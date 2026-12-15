@@ -9,11 +9,12 @@ import platform
 import re
 import tempfile
 import threading
-from collections import Counter, OrderedDict
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import torch
+from sam3.coreml._native import NativeWorker
 
 
 _INTEGER_DTYPES = (torch.bool, torch.int32, torch.int64)
@@ -140,7 +141,7 @@ class CoreMLRuntime:
         model_options=None,
     ):
         self._ct = check_coreml_options(compute_units, precision)
-        self._units = self._ct.ComputeUnit[compute_units]
+        self._units = compute_units
         self._precision = self._ct.precision[precision.upper()]
         self.checkpoint_sha256 = _file_hash(checkpoint_path)
         namespace = _key(
@@ -154,8 +155,11 @@ class CoreMLRuntime:
             }
         )
         default_cache = Path.home() / "Library" / "Caches" / "sam3" / "coreml"
-        self.cache_path = Path(cache_dir or default_cache).expanduser() / namespace
-        self._models = OrderedDict()
+        self.cache_path = (
+            Path(cache_dir or default_cache).expanduser().resolve() / namespace
+        )
+        self._packages = {}
+        self._worker = None
         self._predictions = Counter()
         self._exports = Counter()
         self._lock = threading.RLock()
@@ -175,31 +179,28 @@ class CoreMLRuntime:
     def release_models(self):
         """Release loaded Core ML models and keep their cached packages."""
         with self._lock:
-            self._models.clear()
+            if self._worker is not None:
+                self._worker.close()
+                self._worker = None
+            self._packages.clear()
 
-    def _load_model(self, package):
-        return self._ct.models.MLModel(str(package), compute_units=self._units)
-
-    def _get_model(self, name, signature, graph, inputs, boundary_inputs):
+    def _get_package(self, name, signature, graph, inputs, boundary_inputs):
         key = _key(signature)
         model_key = (name, key)
-        if model_key in self._models:
-            self._models.move_to_end(model_key)
-            return self._models[model_key]
+        if model_key in self._packages:
+            return self._packages[model_key]
 
         directory = self.cache_path / name / key
+        package = directory / "model.mlpackage"
         if directory.exists():
-            model = self._load_model(directory / "model.mlpackage")
             output_types = json.loads((directory / "outputs.json").read_text())
         else:
-            model, output_types = self._export_model(
+            output_types = self._export_model(
                 directory, signature, graph, inputs, boundary_inputs
             )
             self._exports[name] += 1
-        self._models[model_key] = (model, output_types)
-        if len(self._models) > _MAX_LOADED_GRAPHS:
-            self._models.popitem(last=False)
-        return model, output_types
+        self._packages[model_key] = (package, output_types)
+        return package, output_types
 
     def _export_model(self, directory, signature, graph, inputs, boundary_inputs):
         ct = self._ct
@@ -254,9 +255,7 @@ class CoreMLRuntime:
                     or not directory.is_dir()
                 ):
                     raise
-            return self._load_model(
-                directory / "model.mlpackage"
-            ), boundary.output_types
+            return boundary.output_types
 
     def run(self, name, graph, inputs, *, dynamic_shapes=None):
         """Execute a flat tensor graph. Named variants must capture static Python branches."""
@@ -267,20 +266,25 @@ class CoreMLRuntime:
         stage = "export or load"
         try:
             with self._lock:
-                model, output_types = self._get_model(
+                package, output_types = self._get_package(
                     name, signature, graph, inputs, boundary_inputs
                 )
                 stage = "predict"
-                prediction = model.predict(
+                # Mixing native Core ML inference with later TorchScript work
+                # in the same process can crash on macOS.
+                if self._worker is None or self._worker.closed:
+                    self._worker = NativeWorker(self._units, _MAX_LOADED_GRAPHS)
+                prediction = self._worker.predict(
+                    package,
                     {
                         f"input_{index}": tensor.detach().contiguous().numpy()
                         for index, tensor in enumerate(boundary_inputs)
-                    }
+                    },
                 )
                 outputs = []
                 for index, (dtype, scalar) in enumerate(output_types):
-                    result = torch.tensor(
-                        prediction[f"output_{index}"], dtype=_DTYPES[dtype]
+                    result = torch.from_numpy(prediction[f"output_{index}"]).to(
+                        _DTYPES[dtype]
                     )
                     outputs.append(result.reshape(()) if scalar else result)
                 self._predictions[name] += 1

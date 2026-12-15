@@ -75,6 +75,20 @@ class TestCoreMLRuntime(unittest.TestCase):
             self.assertEqual(runtime.component_stats, {"toy.tensor-io": 1})
             self.assertEqual(runtime.component_exports, {"toy.tensor-io": 1})
 
+            # Exercise another cold conversion after prediction and send data
+            # larger than the socket buffers used by the native worker.
+            wide = torch.arange(32768.0)
+            wide_inputs = (wide, wide.remainder(2).bool(), torch.tensor(2))
+            for expected, actual in zip(
+                graph(*wide_inputs),
+                runtime.run("toy.after-predict", graph, wide_inputs),
+            ):
+                torch.testing.assert_close(actual, expected)
+            self.assertEqual(
+                runtime.component_exports, {"toy.tensor-io": 1, "toy.after-predict": 1}
+            )
+            runtime.release_models()
+
             restarted = CoreMLRuntime(
                 checkpoint, cache_dir=root, compute_units="CPU_ONLY"
             )
@@ -86,6 +100,7 @@ class TestCoreMLRuntime(unittest.TestCase):
                 torch.testing.assert_close(actual, expected)
             self.assertEqual(restarted.component_stats, {"toy.tensor-io": 1})
             self.assertEqual(restarted.component_exports, {})
+            restarted.release_models()
 
     def test_export_failure_preserves_the_error(self):
         with tempfile.TemporaryDirectory() as root:

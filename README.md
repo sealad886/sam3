@@ -135,9 +135,11 @@ The first use of a graph exports a local `.mlpackage` from the checkpoint.
 Different prompt and tracking history shapes can require additional graphs.
 Allow time and disk space for the first run. The default cache is
 `~/Library/Caches/sam3/coreml`. Set `coreml_cache_dir` to use another directory.
-Cache entries depend on the checkpoint, graph source, and conversion
-settings. Closing a session releases its state. `predictor.shutdown()` also
-releases loaded Core ML models and keeps the exported packages on disk.
+Cache entries depend on the checkpoint, graph source, and conversion settings.
+Native prediction runs in a separate local process so that the predictor can
+export new shapes after inference. Closing a session releases its state.
+`predictor.shutdown()` also releases loaded Core ML models and keeps the
+exported packages on disk.
 
 Core ML selects compute units from `ALL` by default. Set `coreml_compute_units`
 to `CPU_AND_GPU`, `CPU_AND_NE`, or `CPU_ONLY` to restrict placement. Core ML
@@ -146,6 +148,8 @@ the default. Choose `"float16"` for a separate precision and quality tradeoff.
 Use `predictor.coreml.component_stats` to inspect successful Core ML
 predictions by graph. The [physical qualification script](test/qualify_coreml.py)
 compares masks and object IDs against PyTorch MPS using Meta's checkpoint.
+Use `--save-coreml-result` followed by `--load-coreml-result` to run the two
+backends in separate processes.
 
 ### CUDA
 
