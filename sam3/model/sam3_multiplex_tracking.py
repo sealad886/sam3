@@ -1701,14 +1701,15 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
         # since it's a semantic prompt, we start over
         self.reset_state(inference_state)
 
-        # 1) add text prompt
+        # 1) Select the text or box-exemplar token across the clip.
         if text_str is not None:
             inference_state["text_prompt"] = text_str
-            # add the text prompt into the input batch (to be applied to *all* frames)
             inference_state["input_batch"].find_text_batch[0] = text_str
-            for t in range(inference_state["num_frames"]):
-                text_id = self.TEXT_ID_FOR_TEXT
-                inference_state["input_batch"].find_inputs[t].text_ids[...] = text_id
+            text_id = self.TEXT_ID_FOR_TEXT
+        else:
+            text_id = self.TEXT_ID_FOR_VISUAL
+        for stage in inference_state["input_batch"].find_inputs:
+            stage.text_ids[...] = text_id
 
         # 2) handle box prompt
         assert (boxes_xywh is not None) == (box_labels is not None)

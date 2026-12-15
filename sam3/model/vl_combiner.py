@@ -200,6 +200,18 @@ class SAM3VLBackboneTri(SAM3VLBackbone):
         need_interactive_out: bool = True,
         need_propagation_out: bool = True,
     ):
+        runtime = getattr(self, "_coreml_runtime", None)
+        if runtime is not None:
+            from sam3.coreml.detector import encode_vision
+
+            return encode_vision(
+                self,
+                runtime,
+                samples,
+                need_sam3_out,
+                need_interactive_out,
+                need_propagation_out,
+            )
         return activation_ckpt_wrapper(self._forward_image_tri_no_act_ckpt)(
             samples=samples,
             need_sam3_out=need_sam3_out,

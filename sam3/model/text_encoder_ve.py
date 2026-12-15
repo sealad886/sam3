@@ -287,6 +287,13 @@ class VETextEncoder(nn.Module):
         )
         self.resizer = nn.Linear(self.encoder.width, d_model)
 
+    def encode_tokens(self, tokenized):
+        inputs_embeds = self.encoder.token_embedding(tokenized)
+        _, text_memory = self.encoder(tokenized)
+        assert text_memory.shape[1] == inputs_embeds.shape[1]
+        text_memory_resized = self.resizer(text_memory.transpose(0, 1))
+        return text_memory_resized, inputs_embeds.transpose(0, 1)
+
     def forward(
         self,
         text: Union[List[str], Tuple[torch.Tensor, torch.Tensor, dict]],
@@ -302,28 +309,23 @@ class VETextEncoder(nn.Module):
             tokenized = self.tokenizer(text, context_length=self.context_length).to(
                 device
             )  # [b, seq_len]
-            text_attention_mask = (tokenized != 0).bool()
+            runtime = getattr(self, "_coreml_runtime", None)
+            if runtime is None:
+                text_memory_resized, inputs_embeds = self.encode_tokens(tokenized)
+            else:
+                from sam3.coreml.detector import encode_text
 
-            # manually embed the tokens
-            inputs_embeds = self.encoder.token_embedding(
-                tokenized
-            )  # [b, seq_len, d=1024]
-            _, text_memory = self.encoder(tokenized)  # [b, seq_len, d=1024]
-
-            assert text_memory.shape[1] == inputs_embeds.shape[1]
-            # Invert attention mask because its the opposite in pytorch transformer
-            text_attention_mask = text_attention_mask.ne(1)
-            # Transpose memory because pytorch's attention expects sequence first
-            text_memory = text_memory.transpose(0, 1)
-            # Resize the encoder hidden states to be of the same d_model as the decoder
-            text_memory_resized = self.resizer(text_memory)
+                text_memory_resized, inputs_embeds = encode_text(
+                    self, runtime, tokenized
+                )
+            return tokenized == 0, text_memory_resized, inputs_embeds
         else:
             # The text is already encoded, use as is.
             text_attention_mask, text_memory_resized, tokenized = text
             inputs_embeds = tokenized["inputs_embeds"]
-            assert input_boxes is None or len(input_boxes) == 0, (
-                "Can't replace boxes in text if it's already encoded"
-            )
+            assert (
+                input_boxes is None or len(input_boxes) == 0
+            ), "Can't replace boxes in text if it's already encoded"
 
         # Note that the input_embeds are returned in pytorch's convention (sequence first)
         return (
