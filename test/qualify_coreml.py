@@ -269,6 +269,10 @@ def exercise(predictor, directory, report, save_report):
                 persistent.intersection_update(ids)
             assert boxed_frames == [1, 2]
             assert persistent, "No box-seeded track reached the following frame"
+
+    # Close the box session so Metal can release its accumulated buffers.
+    with session(predictor, directory, offload=True) as video:
+        expect_no_prompt(predictor, video)
         with timed("video_grounding"):
             text = request(predictor, video, "add_prompt", frame_index=0, text="person")
             record(outputs, "video_text", text, 0)
@@ -426,12 +430,17 @@ def compare(reference, target, reference_ids, target_ids):
     assert not (
         reference_ids.keys() ^ target_ids.keys()
     ), "Different stages reported IDs"
-    # Model-allocated IDs need only be consistent across frames within each session.
-    # The explicitly supplied ID is checked numerically in both runs.
-    matches, id_map = {}, {}
+    # The box and text trials use separate sessions and can reuse object IDs.
+    matches = {}
+    box_ids, text_ids = {}, {}
     for name, masks in target.items():
         left_ids, right_ids = reference_ids[name], target_ids[name]
-        if name.startswith(("forward_", "reverse_")):
+        id_map = None
+        if name == "video_box" or name.startswith("box_forward_"):
+            id_map = box_ids
+        elif name == "video_text" or name.startswith(("forward_", "reverse_")):
+            id_map = text_ids
+        if id_map is not None:
             for left_id, left_mask in zip(left_ids, reference[name]):
                 scores = [
                     np.count_nonzero(left_mask & right_mask)
@@ -450,18 +459,20 @@ def compare(reference, target, reference_ids, target_ids):
         assert (
             matches[name] >= IOU_FLOOR
         ), f"Mask IoU {matches[name]:.4f} below threshold at {name}"
-    assert len(set(id_map.values())) == len(id_map)
+    assert all(
+        len(set(mapping.values())) == len(mapping) for mapping in (box_ids, text_ids)
+    )
     if "point_correction" in reference:
         (corrected_mps,) = reference_ids["point_correction"]
         (corrected_coreml,) = target_ids["point_correction"]
         assert (
-            id_map[corrected_mps] == corrected_coreml
+            text_ids[corrected_mps] == corrected_coreml
         ), "Point correction selected different tracks"
     if "point_add" in reference:
         assert (
-            id_map[NEW_OBJECT_ID] == NEW_OBJECT_ID
+            text_ids[NEW_OBJECT_ID] == NEW_OBJECT_ID
         ), "Caller-supplied object ID changed"
-    return matches, id_map
+    return matches, {"box": box_ids, "text": text_ids}
 
 
 def source_identity():
@@ -495,10 +506,13 @@ def main():
     phases = parser.add_mutually_exclusive_group()
     phases.add_argument("--save-mps-baseline", type=Path, metavar="NPZ")
     phases.add_argument("--load-mps-baseline", type=Path, metavar="NPZ")
+    phases.add_argument("--save-coreml-result", type=Path, metavar="NPZ")
+    phases.add_argument("--load-coreml-result", type=Path, metavar="NPZ")
     args = parser.parse_args()
     for option, path in (
         ("--report", args.report),
         ("--save-mps-baseline", args.save_mps_baseline),
+        ("--save-coreml-result", args.save_coreml_result),
         ("--coreml-cache-dir", args.coreml_cache_dir),
     ):
         if path and path.expanduser().resolve().is_relative_to(ROOT):
@@ -508,7 +522,7 @@ def main():
     if not (platform.system() == "Darwin" and platform.machine() == "arm64"):
         parser.error("qualification requires physical Apple Silicon")
     fallback = os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK")
-    if not args.load_mps_baseline and (
+    if not (args.load_mps_baseline or args.save_coreml_result) and (
         fallback not in (None, "0") or not torch.backends.mps.is_available()
     ):
         parser.error("native MPS with PYTORCH_ENABLE_MPS_FALLBACK=0 is required")
@@ -544,50 +558,65 @@ def main():
     def save_report():
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 
-    try:
-        with tempfile.TemporaryDirectory() as directory:
-            for frame in FRAMES:
-                shutil.copy(frame, directory)
-            if args.load_mps_baseline:
-                with np.load(args.load_mps_baseline, allow_pickle=False) as archive:
-                    baseline = json.loads(archive["metadata"].item())
-                    assert (
-                        baseline["identity"] == identity
-                    ), "MPS baseline source, checkpoint, or platform mismatch"
-                    reference = {
-                        name: archive[name] for name in baseline["mps"]["outputs"]
-                    }
-                report["results"]["mps"] = baseline["mps"]
-            else:
-                mps = report["results"]["mps"] = {
-                    "pytorch_enable_mps_fallback": fallback
-                }
-                captured = run_backend("mps", args, directory, mps, save_report)
-                reference = {name: masks for name, (_, masks) in captured.items()}
-                del captured
-                gc.collect()
-                torch.mps.empty_cache()
-                if args.save_mps_baseline:
-                    assert (
-                        source_identity() == source
-                    ), "Checkout changed during the MPS run"
-                    metadata = json.dumps({"identity": identity, "mps": mps})
-                    np.savez_compressed(
-                        args.save_mps_baseline, metadata=metadata, **reference
-                    )
-                    report["status"] = "baseline_saved"
-                    return 0
-            coreml = report["results"]["coreml"] = {
+    def capture(backend, directory):
+        if backend == "mps":
+            details = {"pytorch_enable_mps_fallback": fallback}
+        else:
+            details = {
                 "package_version": version("coremltools"),
                 "compute_units": args.coreml_compute_units,
                 "precision": args.coreml_precision,
             }
-            captured = run_backend("coreml", args, directory, coreml, save_report)
+        report["results"][backend] = details
+        captured = run_backend(backend, args, directory, details, save_report)
+        return {name: masks for name, (_, masks) in captured.items()}
+
+    def save_result(path, backend, masks):
+        assert source_identity() == source, "Checkout changed during qualification"
+        metadata = json.dumps(
+            {"identity": identity, backend: report["results"][backend]}
+        )
+        np.savez_compressed(path, metadata=metadata, **masks)
+
+    def load_result(path, backend):
+        with np.load(path, allow_pickle=False) as archive:
+            stored = json.loads(archive["metadata"].item())
+            assert (
+                stored["identity"] == identity
+            ), f"{backend} capture source, checkpoint, or platform mismatch"
+            report["results"][backend] = stored[backend]
+            return {name: archive[name] for name in stored[backend]["outputs"]}
+
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            for frame in FRAMES:
+                shutil.copy(frame, directory)
+            if args.save_coreml_result:
+                save_result(
+                    args.save_coreml_result, "coreml", capture("coreml", directory)
+                )
+                report["status"] = "coreml_result_saved"
+                return 0
+            if args.load_mps_baseline:
+                reference = load_result(args.load_mps_baseline, "mps")
+            else:
+                reference = capture("mps", directory)
+                gc.collect()
+                torch.mps.empty_cache()
+                if args.save_mps_baseline:
+                    save_result(args.save_mps_baseline, "mps", reference)
+                    report["status"] = "baseline_saved"
+                    return 0
+            target = (
+                load_result(args.load_coreml_result, "coreml")
+                if args.load_coreml_result
+                else capture("coreml", directory)
+            )
             iou, ids = compare(
                 reference,
-                {name: masks for name, (_, masks) in captured.items()},
+                target,
                 report["results"]["mps"]["outputs"],
-                coreml["outputs"],
+                report["results"]["coreml"]["outputs"],
             )
             report["minimum_iou_vs_mps"] = iou
             report["video_obj_id_mapping_mps_to_coreml"] = ids

@@ -70,10 +70,29 @@ class TestCoreMLQualification(unittest.TestCase):
         iou, mapping = compare(reference, target, reference_ids, target_ids)
 
         self.assertEqual(iou, {"forward_0": 1.0, "reverse_0": 1.0})
-        self.assertEqual(mapping, {1: 11, 2: 12})
+        self.assertEqual(mapping, {"box": {}, "text": {1: 11, 2: 12}})
         target_ids["reverse_0"] = [12, 11]
         with self.assertRaisesRegex(AssertionError, "Object identity changed"):
             compare(reference, target, reference_ids, target_ids)
+
+    def test_box_seed_and_followup_share_ids_independently_of_text(self):
+        masks = np.array([[[True, False]], [[False, True]]])
+        reference = {
+            stage: masks
+            for stage in ("video_box", "box_forward_1", "box_forward_2", "forward_0")
+        }
+        reference_ids = {stage: [1, 2] for stage in reference}
+        target_ids = dict.fromkeys(reference, [21, 22])
+        target_ids["forward_0"] = [11, 12]
+
+        _, mapping = compare(reference, reference, reference_ids, target_ids)
+
+        self.assertEqual(mapping, {"box": {1: 21, 2: 22}, "text": {1: 11, 2: 12}})
+        target_ids["box_forward_2"] = [22, 21]
+        with self.assertRaisesRegex(
+            AssertionError, "Object identity changed at box_forward_2"
+        ):
+            compare(reference, reference, reference_ids, target_ids)
 
     def test_cached_reverse_results_do_not_satisfy_coreml_coverage(self):
         text = GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes0"}

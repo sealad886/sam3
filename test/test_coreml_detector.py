@@ -88,6 +88,10 @@ class TestCoreMLDetector(TestCase):
             context_length=4,
             vocab_size=16,
         ).eval()
+        positions = encoder.encoder.positional_embedding
+        positions.copy_(
+            torch.linspace(-0.1, 0.1, positions.numel()).reshape_as(positions)
+        )
         tokens = torch.tensor([[1, 2, 0, 0], [3, 4, 5, 0]])
         runner = TensorRunner()
         expected = encoder.encode_tokens(tokens)
