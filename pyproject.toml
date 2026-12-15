@@ -25,17 +25,23 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
+    "einops",
     "timm>=1.0.17",
     "numpy>=1.26,<2",
     "tqdm",
     "ftfy==6.1.1",
     "regex",
     "iopath>=0.1.10",
+    "psutil",
+    "scipy",
     "typing_extensions",
     "huggingface_hub",
 ]
 
 [project.optional-dependencies]
+inference = [
+    "opencv-python",
+]
 dev = [
     "pytest",
     "pytest-cov",
@@ -59,9 +65,8 @@ notebooks = [
     "ipycanvas",
     "ipympl",
     "pycocotools",
-    "decord",
+    "decord; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "opencv-python",
-    "einops",
     "scikit-image",
     "scikit-learn",
 ]
@@ -70,7 +75,6 @@ train = [
     "submitit",
     "tensorboard",
     "zstandard",
-    "scipy",
     "torchmetrics",
     "fvcore",
     "fairscale",
