@@ -496,6 +496,42 @@ def source_identity():
     }
 
 
+def validate_artifact_paths(args):
+    inputs = ("checkpoint", "load_mps_baseline", "load_coreml_result")
+    outputs = ("report", "save_mps_baseline", "save_coreml_result", "coreml_cache_dir")
+    paths = {}
+    for name in inputs + outputs:
+        path = getattr(args, name)
+        if path is not None:
+            paths[name] = path.expanduser().resolve()
+
+    occupied = {name: paths[name] for name in inputs if name in paths}
+    for name in outputs:
+        if name not in paths:
+            continue
+        path = paths[name]
+        option = f"--{name.replace('_', '-')}"
+        if path.is_relative_to(ROOT):
+            raise ValueError(f"{option} must point outside the checkout")
+        for occupied_name, occupied_path in occupied.items():
+            same_file = path == occupied_path
+            try:
+                same_file = same_file or path.samefile(occupied_path)
+            except FileNotFoundError:
+                pass
+            if same_file:
+                other = f"--{occupied_name.replace('_', '-')}"
+                raise ValueError(f"{option} must use a different path from {other}")
+        occupied[name] = path
+    vars(args).update(paths)
+
+
+def write_archive(path, metadata, masks):
+    # Passing a stream keeps NumPy from appending .npz to the validated path.
+    with path.open("wb") as archive:
+        np.savez_compressed(archive, metadata=metadata, **masks)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -509,14 +545,10 @@ def main():
     phases.add_argument("--save-coreml-result", type=Path, metavar="NPZ")
     phases.add_argument("--load-coreml-result", type=Path, metavar="NPZ")
     args = parser.parse_args()
-    for option, path in (
-        ("--report", args.report),
-        ("--save-mps-baseline", args.save_mps_baseline),
-        ("--save-coreml-result", args.save_coreml_result),
-        ("--coreml-cache-dir", args.coreml_cache_dir),
-    ):
-        if path and path.expanduser().resolve().is_relative_to(ROOT):
-            parser.error(f"{option} must point outside the checkout")
+    try:
+        validate_artifact_paths(args)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if Path(sam3.__file__).resolve().parents[1] != ROOT:
         parser.error("install this checkout in editable mode before qualification")
     if not (platform.system() == "Darwin" and platform.machine() == "arm64"):
@@ -576,7 +608,7 @@ def main():
         metadata = json.dumps(
             {"identity": identity, backend: report["results"][backend]}
         )
-        np.savez_compressed(path, metadata=metadata, **masks)
+        write_archive(path, metadata, masks)
 
     def load_result(path, backend):
         with np.load(path, allow_pickle=False) as archive:

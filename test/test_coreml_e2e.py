@@ -3,6 +3,8 @@
 """Checkpoint-free checks for the official Core ML qualification gates."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,11 +15,98 @@ from qualify_coreml import (
     compare,
     GROUNDING_COMPONENTS,
     TRACKING_COMPONENTS,
+    validate_artifact_paths,
+    write_archive,
 )
 from sam3.model.sam3_multiplex_tracking import Sam3MultiplexTracking
 
 
 class TestCoreMLQualification(unittest.TestCase):
+    def test_report_cannot_alias_checkpoint_or_loaded_archive(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory)
+            checkpoint = destination / "model.pt"
+            checkpoint.write_bytes(b"checkpoint")
+            loaded = destination / "reference.npz"
+            loaded.write_bytes(b"reference")
+            hardlink = destination / "hardlink"
+            hardlink.hardlink_to(loaded)
+            symlink = destination / "symlink"
+            symlink.symlink_to(loaded)
+
+            for option, report in (
+                ("checkpoint", checkpoint),
+                ("load_mps_baseline", hardlink),
+                ("load_coreml_result", symlink),
+            ):
+                with self.subTest(option=option):
+                    args = SimpleNamespace(
+                        checkpoint=checkpoint,
+                        report=report,
+                        load_mps_baseline=(
+                            loaded if option == "load_mps_baseline" else None
+                        ),
+                        load_coreml_result=(
+                            loaded if option == "load_coreml_result" else None
+                        ),
+                        save_mps_baseline=None,
+                        save_coreml_result=None,
+                        coreml_cache_dir=None,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, f"--report.*--{option.replace('_', '-')}"
+                    ):
+                        validate_artifact_paths(args)
+
+            self.assertEqual(checkpoint.read_bytes(), b"checkpoint")
+            self.assertEqual(loaded.read_bytes(), b"reference")
+
+    def test_archive_output_cannot_alias_checkpoint_or_report(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory)
+            checkpoint = destination / "model.pt"
+            checkpoint.write_bytes(b"checkpoint")
+            hardlink = destination / "save"
+            hardlink.hardlink_to(checkpoint)
+            report = destination / "report"
+            for option in ("save_mps_baseline", "save_coreml_result"):
+                for save, conflicts_with in (
+                    (hardlink, "checkpoint"),
+                    (report, "report"),
+                ):
+                    with self.subTest(option=option, conflicts_with=conflicts_with):
+                        args = SimpleNamespace(
+                            checkpoint=checkpoint,
+                            report=report,
+                            load_mps_baseline=None,
+                            load_coreml_result=None,
+                            save_mps_baseline=(
+                                save if option == "save_mps_baseline" else None
+                            ),
+                            save_coreml_result=(
+                                save if option == "save_coreml_result" else None
+                            ),
+                            coreml_cache_dir=None,
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            f"--{option.replace('_', '-')}.*--{conflicts_with}",
+                        ):
+                            validate_artifact_paths(args)
+            self.assertEqual(checkpoint.read_bytes(), b"checkpoint")
+            self.assertFalse(report.exists())
+
+    def test_archive_writer_preserves_exact_path_without_npz_suffix(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "result"
+            sibling = path.with_suffix(".npz")
+            sibling.write_bytes(b"existing input archive")
+            write_archive(path, "metadata", {"mask": np.array([True])})
+            with np.load(path, allow_pickle=False) as archive:
+                self.assertEqual(archive["metadata"].item(), "metadata")
+                self.assertEqual(archive["mask"].tolist(), [True])
+            self.assertEqual(sibling.read_bytes(), b"existing input archive")
+
     def test_box_only_grounding_uses_visual_token_and_compound_uses_text(self):
         model = Mock(spec=Sam3MultiplexTracking)
         model.TEXT_ID_FOR_VISUAL = Sam3MultiplexTracking.TEXT_ID_FOR_VISUAL
