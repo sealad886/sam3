@@ -287,38 +287,34 @@ class Sam3MultiplexImageBase(Sam3Image):
             A single Prompt with batched tensors.
         """
 
-        # Helper function to batch tensors along specified dimension
-        def batch_tensors(tensors, dim):
-            if tensors[0] is None:
-                return None
-            return torch.cat(tensors, dim=dim)
+        def batch(embeddings, masks, labels):
+            if embeddings[0] is None:
+                return None, None, None
+            max_length = max(tensor.size(0) for tensor in embeddings)
+            for row, (tensor, mask, label) in enumerate(zip(embeddings, masks, labels)):
+                length, batch_size, channels = tensor.shape
+                padding = max_length - length
+                if padding:
+                    embeddings[row] = torch.cat(
+                        (tensor, tensor.new_zeros((padding, batch_size, channels)))
+                    )
+                    masks[row] = torch.cat(
+                        (mask, mask.new_ones((batch_size, padding))), dim=1
+                    )
+                    labels[row] = torch.cat((label, label.new_zeros((padding, batch_size))))
+            return torch.cat(embeddings, dim=1), torch.cat(masks), torch.cat(labels, dim=1)
 
-        # Batch box embeddings (N_boxes x B x C_box - batch along dim 1)
-        box_embeddings_list = [p.box_embeddings for p in chunk_prompts]
-        batched_box_embeddings = batch_tensors(box_embeddings_list, dim=1)
-
-        # Batch box mask (B x N_boxes - batch along dim 0)
-        box_mask_list = [p.box_mask for p in chunk_prompts]
-        batched_box_mask = batch_tensors(box_mask_list, dim=0)
-
-        # Batch box labels (N_boxes x B - batch along dim 1)
-        box_labels_list = [p.box_labels for p in chunk_prompts]
-        batched_box_labels = batch_tensors(box_labels_list, dim=1)
-
-        # Batch point embeddings (N_points x B x C_point - batch along dim 1)
-        point_embeddings_list = [p.point_embeddings for p in chunk_prompts]
-        batched_point_embeddings = batch_tensors(point_embeddings_list, dim=1)
-
-        # Batch point mask (B x N_points - batch along dim 0)
-        point_mask_list = [p.point_mask for p in chunk_prompts]
-        batched_point_mask = batch_tensors(point_mask_list, dim=0)
-
-        # Batch point labels (N_points x B - batch along dim 1)
-        point_labels_list = [p.point_labels for p in chunk_prompts]
-        batched_point_labels = batch_tensors(point_labels_list, dim=1)
-
-        # Create batched Prompt
-        batched_prompt = Prompt(
+        batched_box_embeddings, batched_box_mask, batched_box_labels = batch(
+            [p.box_embeddings for p in chunk_prompts],
+            [p.box_mask for p in chunk_prompts],
+            [p.box_labels for p in chunk_prompts],
+        )
+        batched_point_embeddings, batched_point_mask, batched_point_labels = batch(
+            [p.point_embeddings for p in chunk_prompts],
+            [p.point_mask for p in chunk_prompts],
+            [p.point_labels for p in chunk_prompts],
+        )
+        return Prompt(
             box_embeddings=batched_box_embeddings,
             box_mask=batched_box_mask,
             box_labels=batched_box_labels,
@@ -326,8 +322,6 @@ class Sam3MultiplexImageBase(Sam3Image):
             point_mask=batched_point_mask,
             point_labels=batched_point_labels,
         )
-
-        return batched_prompt
 
 
 def _grounding_frame_window(
@@ -392,6 +386,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         propagate_in_video_start_frame_idx=None,
         # feature_cache for buffered backbone computation
         feature_cache=None,
+        frame_geometric_prompts=None,
         **kwargs,
     ):
         """
@@ -430,6 +425,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
                     nms_iou_thresh=nms_iou_thresh,
                     nms_use_iom=nms_use_iom,
                     feature_cache=feature_cache,
+                    frame_geometric_prompts=frame_geometric_prompts,
                 )
 
         # read out the current frame's results from `multigpu_buffer`
@@ -492,6 +488,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
                     nms_prob_thresh=nms_prob_thresh,
                     nms_iou_thresh=nms_iou_thresh,
                     feature_cache=feature_cache,
+                    frame_geometric_prompts=frame_geometric_prompts,
                 )
 
         return out, backbone_out
@@ -510,10 +507,16 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         nms_iou_thresh=None,
         nms_use_iom=False,
         feature_cache=None,
+        frame_geometric_prompts=None,
     ):
         """Compute FA outputs on a chunk of frames and store their results in multigpu_buffer."""
         # each GPU computes FA on one frame in the chunk (in a round-robin manner)
         frame_idx_local_gpu = min(frame_idx_begin + self.rank, frame_idx_end - 1)
+        find_input = find_inputs[frame_idx_local_gpu % len(find_inputs)]
+        if frame_geometric_prompts is not None:
+            geometric_prompt = frame_geometric_prompts[frame_idx_local_gpu]
+            if geometric_prompt is None:
+                geometric_prompt = self._get_geo_prompt_from_find_input(find_input)
         # `forward_grounding` (from base class `Sam3MultiplexImageBase`) runs FA on a single frame
         with torch.profiler.record_function("forward_grounding"):
             out_local = self.forward_grounding(
@@ -521,7 +524,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
                 # HACK: Since find_inputs is on GPU having to realloc is expensive so changing the values in place for the prod usecase
                 # i.e. when using the streaming frame loader resource instead of local file. For non-prod is always
                 # frame_idx_local_gpu < len(find_inputs) so should be a no-op
-                find_input=find_inputs[frame_idx_local_gpu % len(find_inputs)],
+                find_input=find_input,
                 find_target=None,
                 geometric_prompt=geometric_prompt,
                 feature_cache=feature_cache,
@@ -687,6 +690,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         feature_cache=None,
         # batch_size for batched forward_grounding (default: 16)
         batch_size=16,
+        frame_geometric_prompts=None,
     ):
         """
         Fully batched forward_grounding that processes chunks of frames together on each GPU.
@@ -716,6 +720,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
             propagate_in_video_start_frame_idx: Start frame index for propagation.
             feature_cache: Optional dictionary for backbone feature caching.
             batch_size: Number of frames to batch together per GPU (default: 16).
+            frame_geometric_prompts: Optional per-frame session prompt overrides.
 
         Returns:
             Tuple of (out, backbone_out) where out contains detection results for frame_idx.
@@ -753,6 +758,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
                     nms_use_iom=nms_use_iom,
                     feature_cache=feature_cache,
                     return_sam2_backbone_feats=return_sam2_backbone_feats,
+                    frame_geometric_prompts=frame_geometric_prompts,
                 )
                 grounding_cache["grounding_buffer"][chunk_key] = chunk_outputs
 
@@ -788,6 +794,7 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         nms_use_iom: bool,
         feature_cache,
         return_sam2_backbone_feats: bool,
+        frame_geometric_prompts=None,
     ):
         """
         Process a chunk of frames through the full forward_grounding pipeline in batch.
@@ -795,10 +802,16 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         chunk_size = chunk_end - chunk_start
 
         # Build geometric prompts for the chunk
-        chunk_geo_prompts = [
-            self._get_geo_prompt_from_find_input(find_inputs[i % len(find_inputs)])
-            for i in range(chunk_start, chunk_end)
-        ]
+        chunk_geo_prompts = []
+        for index in range(chunk_start, chunk_end):
+            prompt = None
+            if frame_geometric_prompts is not None:
+                prompt = frame_geometric_prompts[index]
+            if prompt is None:
+                prompt = self._get_geo_prompt_from_find_input(
+                    find_inputs[index % len(find_inputs)]
+                )
+            chunk_geo_prompts.append(prompt)
 
         # Batch the find_inputs for this chunk
         batched_find_input = self._batch_find_inputs(

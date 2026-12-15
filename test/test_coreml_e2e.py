@@ -78,7 +78,7 @@ class TestCoreMLQualification(unittest.TestCase):
     def test_cached_reverse_results_do_not_satisfy_coreml_coverage(self):
         text = GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes0"}
         box = GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes1"}
-        seeded = box | {
+        seeded = text | {
             "tracker_mask_seed",
             "tracker_interactive_pointer",
             "tracker_interaction_mask_single",
@@ -94,6 +94,7 @@ class TestCoreMLQualification(unittest.TestCase):
             for stage, names in (
                 ("image_text", text),
                 ("image_box", box),
+                ("video_box", box),
                 ("warm_image_text", text),
                 ("video_grounding", seeded),
                 ("forward_tracking", tracker),
@@ -101,7 +102,16 @@ class TestCoreMLQualification(unittest.TestCase):
                 ("reverse_tracking", tracker),
             )
         }
+        counts["box_tracking"] = dict.fromkeys(
+            {"detector_geometry_points0_boxes0", "detector_geometry_points0_boxes1"}, 1
+        )
         check_component_coverage(counts)
+        counts["box_tracking"]["detector_geometry_points0_boxes1"] = 2
+        with self.assertRaisesRegex(
+            AssertionError, "Expected one Core ML box geometry prediction"
+        ):
+            check_component_coverage(counts)
+        counts["box_tracking"]["detector_geometry_points0_boxes1"] = 1
         counts["reverse_tracking"] = {}
         with self.assertRaisesRegex(
             AssertionError, "No Core ML predictions in reverse_tracking"

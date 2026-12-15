@@ -638,6 +638,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             orig_vid_width=inference_state["orig_width"],
             is_image_only=inference_state["is_image_only"],
             offload_state_to_cpu=inference_state.get("offload_state_to_cpu", False),
+            frame_geometric_prompts=inference_state["per_frame_geometric_prompt"],
         )
         # update inference state
         inference_state["sam2_inference_states"] = tracker_states_local_new
@@ -2700,6 +2701,7 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
             input_batch=input_batch,
             geometric_prompt=geometric_prompt,
             feature_cache=feature_cache,
+            frame_geometric_prompts=inference_state["per_frame_geometric_prompt"],
         )
 
     @torch.inference_mode()

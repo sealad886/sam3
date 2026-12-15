@@ -439,6 +439,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_width: int,
         is_image_only: bool = False,
         offload_state_to_cpu=False,
+        frame_geometric_prompts=None,
     ):
         profiling_enabled = self._start_profiling(frame_idx)
 
@@ -456,6 +457,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 orig_vid_width=orig_vid_width,
                 is_image_only=is_image_only,
                 offload_state_to_cpu=offload_state_to_cpu,
+                frame_geometric_prompts=frame_geometric_prompts,
             )
         finally:
             if profiling_enabled:
@@ -485,6 +487,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_width: int,
         is_image_only: bool,
         offload_state_to_cpu=False,
+        frame_geometric_prompts=None,
     ):
         """
         This function handles one-step inference for the multiplex model in an SPMD manner.
@@ -513,6 +516,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 feature_cache=feature_cache,
                 use_batched_grounding=self.use_batched_grounding,
                 batched_grounding_batch_size=self.batched_grounding_batch_size,
+                frame_geometric_prompts=frame_geometric_prompts,
             )
 
         # Step 2: each GPU propagates its local SAM2 states to get the SAM2 prediction masks.
@@ -652,6 +656,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         reverse: bool,
         use_batched_grounding: bool = False,
         batched_grounding_batch_size: int = 16,
+        frame_geometric_prompts=None,
     ):
         # Step 1: if text feature is not cached in `feature_cache`, compute and cache it
         text_batch_key = tuple(input_batch.find_text_batch)
@@ -702,6 +707,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                         propagate_in_video_start_frame_idx=start_frame_idx,
                         feature_cache=feature_cache,
                         batch_size=batched_grounding_batch_size,
+                        frame_geometric_prompts=frame_geometric_prompts,
                     )
                 )
         else:
@@ -733,6 +739,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                     propagate_in_video_start_frame_idx=start_frame_idx,
                     # pass feature_cache for buffered backbone computation
                     feature_cache=feature_cache,
+                    frame_geometric_prompts=frame_geometric_prompts,
                 )
 
         # note: detections in `sam3_image_out` has already gone through NMS

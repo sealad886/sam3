@@ -161,10 +161,11 @@ def check_component_coverage(stage_counts):
     required = {
         "image_text": GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes0"},
         "image_box": GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes1"},
+        "video_box": GROUNDING_COMPONENTS | {"detector_geometry_points0_boxes1"},
         "warm_image_text": GROUNDING_COMPONENTS,
         "video_grounding": GROUNDING_COMPONENTS
         | {
-            "detector_geometry_points0_boxes1",
+            "detector_geometry_points0_boxes0",
             "tracker_mask_seed",
             "tracker_interactive_pointer",
         },
@@ -178,6 +179,12 @@ def check_component_coverage(stage_counts):
         assert (
             not missing
         ), f"No Core ML predictions in {stage} for {', '.join(missing)}"
+    assert (
+        stage_counts["box_tracking"].get("detector_geometry_points0_boxes1") == 1
+    ), "Expected one Core ML box geometry prediction for the prompted video frame"
+    assert (
+        stage_counts["box_tracking"].get("detector_geometry_points0_boxes0") == 1
+    ), "Expected one Core ML no-box geometry prediction for the following video frame"
     assert any(
         count > 0 and name.startswith("tracker_interaction_points_")
         for name, count in stage_counts["point_prompts"].items()
@@ -240,7 +247,7 @@ def exercise(predictor, directory, report, save_report):
 
     with session(predictor, directory, offload=True) as video:
         expect_no_prompt(predictor, video)
-        with timed("video_grounding"):
+        with timed("video_box"):
             box = request(
                 predictor,
                 video,
@@ -249,7 +256,20 @@ def exercise(predictor, directory, report, save_report):
                 bounding_boxes=[[615 / 1280, 270 / 720, 365 / 1280, 450 / 720]],
                 bounding_box_labels=[1],
             )
-            record(outputs, "video_box", box, 1)
+            box_ids, _ = record(outputs, "video_box", box, 1)
+        with timed("box_tracking"):
+            boxed_frames = []
+            persistent = set(box_ids)
+            for result in stream(
+                predictor, video, start_frame_index=1, max_frame_num_to_track=1
+            ):
+                idx = result["frame_index"]
+                ids, _ = record(outputs, f"box_forward_{idx}", result, idx)
+                boxed_frames.append(idx)
+                persistent.intersection_update(ids)
+            assert boxed_frames == [1, 2]
+            assert persistent, "No box-seeded track reached the following frame"
+        with timed("video_grounding"):
             text = request(predictor, video, "add_prompt", frame_index=0, text="person")
             record(outputs, "video_text", text, 0)
 
@@ -476,6 +496,13 @@ def main():
     phases.add_argument("--save-mps-baseline", type=Path, metavar="NPZ")
     phases.add_argument("--load-mps-baseline", type=Path, metavar="NPZ")
     args = parser.parse_args()
+    for option, path in (
+        ("--report", args.report),
+        ("--save-mps-baseline", args.save_mps_baseline),
+        ("--coreml-cache-dir", args.coreml_cache_dir),
+    ):
+        if path and path.expanduser().resolve().is_relative_to(ROOT):
+            parser.error(f"{option} must point outside the checkout")
     if Path(sam3.__file__).resolve().parents[1] != ROOT:
         parser.error("install this checkout in editable mode before qualification")
     if not (platform.system() == "Darwin" and platform.machine() == "arm64"):
