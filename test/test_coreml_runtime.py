@@ -49,7 +49,8 @@ class TestCoreMLBuilder(unittest.TestCase):
 @unittest.skipUnless(
     platform.system() == "Darwin"
     and platform.machine() == "arm64"
-    and importlib.util.find_spec("coremltools"),
+    and importlib.util.find_spec("coremltools")
+    and importlib.util.find_spec("CoreML"),
     "Native Core ML Tools for macOS arm64 required",
 )
 class TestCoreMLRuntime(unittest.TestCase):
@@ -75,8 +76,8 @@ class TestCoreMLRuntime(unittest.TestCase):
             self.assertEqual(runtime.component_stats, {"toy.tensor-io": 1})
             self.assertEqual(runtime.component_exports, {"toy.tensor-io": 1})
 
-            # Exercise another cold conversion after prediction and send data
-            # larger than the socket buffers used by the native worker.
+            # Exercise another cold conversion after native prediction. This
+            # also checks that the bridge preserves a larger input and output.
             wide = torch.arange(32768.0)
             wide_inputs = (wide, wide.remainder(2).bool(), torch.tensor(2))
             for expected, actual in zip(

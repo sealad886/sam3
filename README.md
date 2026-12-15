@@ -136,8 +136,7 @@ Different prompt and tracking history shapes can require additional graphs.
 Allow time and disk space for the first run. The default cache is
 `~/Library/Caches/sam3/coreml`. Set `coreml_cache_dir` to use another directory.
 Cache entries depend on the checkpoint, graph source, and conversion settings.
-Native prediction runs in a separate local process so that the predictor can
-export new shapes after inference. Closing a session releases its state.
+Core ML owns the tensor buffers used for prediction. Closing a session releases its state.
 `predictor.shutdown()` also releases loaded Core ML models and keeps the
 exported packages on disk.
 

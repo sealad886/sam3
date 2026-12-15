@@ -46,10 +46,10 @@ jobs:
         run: |
           python -m pip install '.[${{ matrix.extra }}]'
           python -m pip check
-      - name: Check installed Core ML Tools
+      - name: Check installed Core ML Tools and system bindings
         if: runner.os == 'macOS'
         working-directory: ${{ runner.temp }}
-        run: python -c "import coremltools; print(coremltools.__version__)"
+        run: python -c "import CoreML, coremltools; print(CoreML.MLMultiArray, coremltools.__version__)"
       - name: Check installed imports and run checkpoint-free tests
         working-directory: ${{ runner.temp }}
         run: |

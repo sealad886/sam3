@@ -4,17 +4,18 @@
 
 import errno
 import hashlib
+import importlib.util
 import json
 import platform
 import re
 import tempfile
 import threading
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 import numpy as np
 import torch
-from sam3.coreml._native import NativeWorker
+from sam3.coreml._native import NativeModel
 
 
 _INTEGER_DTYPES = (torch.bool, torch.int32, torch.int64)
@@ -34,6 +35,8 @@ def check_coreml_options(compute_units, precision):
         raise RuntimeError("SAM 3.1 Core ML requires macOS on Apple Silicon (arm64)")
     if int(platform.mac_ver()[0].split(".")[0]) < 15:
         raise RuntimeError("SAM 3.1 Core ML requires macOS 15 or newer")
+    if importlib.util.find_spec("CoreML") is None:
+        raise ImportError("Install SAM3 with the [coreml] extra for Core ML")
     try:
         import coremltools as ct
     except ImportError as error:
@@ -158,8 +161,7 @@ class CoreMLRuntime:
         self.cache_path = (
             Path(cache_dir or default_cache).expanduser().resolve() / namespace
         )
-        self._packages = {}
-        self._worker = None
+        self._models = OrderedDict()
         self._predictions = Counter()
         self._exports = Counter()
         self._lock = threading.RLock()
@@ -179,16 +181,16 @@ class CoreMLRuntime:
     def release_models(self):
         """Release loaded Core ML models and keep their cached packages."""
         with self._lock:
-            if self._worker is not None:
-                self._worker.close()
-                self._worker = None
-            self._packages.clear()
+            for model, _ in self._models.values():
+                model.close()
+            self._models.clear()
 
-    def _get_package(self, name, signature, graph, inputs, boundary_inputs):
+    def _get_model(self, name, signature, graph, inputs, boundary_inputs):
         key = _key(signature)
         model_key = (name, key)
-        if model_key in self._packages:
-            return self._packages[model_key]
+        if model_key in self._models:
+            self._models.move_to_end(model_key)
+            return self._models[model_key]
 
         directory = self.cache_path / name / key
         package = directory / "model.mlpackage"
@@ -199,8 +201,12 @@ class CoreMLRuntime:
                 directory, signature, graph, inputs, boundary_inputs
             )
             self._exports[name] += 1
-        self._packages[model_key] = (package, output_types)
-        return package, output_types
+        if len(self._models) == _MAX_LOADED_GRAPHS:
+            _, (evicted_model, _) = self._models.popitem(last=False)
+            evicted_model.close()
+        model = NativeModel(package, self._units)
+        self._models[model_key] = (model, output_types)
+        return model, output_types
 
     def _export_model(self, directory, signature, graph, inputs, boundary_inputs):
         ct = self._ct
@@ -266,16 +272,11 @@ class CoreMLRuntime:
         stage = "export or load"
         try:
             with self._lock:
-                package, output_types = self._get_package(
+                model, output_types = self._get_model(
                     name, signature, graph, inputs, boundary_inputs
                 )
                 stage = "predict"
-                # Mixing native Core ML inference with later TorchScript work
-                # in the same process can crash on macOS.
-                if self._worker is None or self._worker.closed:
-                    self._worker = NativeWorker(self._units, _MAX_LOADED_GRAPHS)
-                prediction = self._worker.predict(
-                    package,
+                prediction = model.predict(
                     {
                         f"input_{index}": tensor.detach().contiguous().numpy()
                         for index, tensor in enumerate(boundary_inputs)
