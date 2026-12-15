@@ -395,7 +395,11 @@ class MultiplexState:
 
         # Apply mux matrix: (num_buckets * multiplex_count, batch_size) @ (batch_size, features)
         # Result: (num_buckets * multiplex_count, features)
-        result_flat = self.mux_matrix @ x_flat
+        matrix = self.mux_matrix
+        if matrix.device != x_flat.device:
+            # Tracker session state may be offloaded to CPU.
+            matrix = matrix.to(x_flat)
+        result_flat = matrix @ x_flat
 
         result = result_flat.view(output_shape)
         return result
@@ -417,7 +421,11 @@ class MultiplexState:
 
         # Apply demux matrix: (total_valid_entries, num_buckets*multiplex_count) @ (num_buckets*multiplex_count, features)
         # Result: (total_valid_entries, features)
-        result_flat = self.demux_matrix @ x_flat
+        matrix = self.demux_matrix
+        if matrix.device != x_flat.device:
+            # Tracker session state may be offloaded to CPU.
+            matrix = matrix.to(x_flat)
+        result_flat = matrix @ x_flat
 
         result = result_flat.view(output_shape)
         return result

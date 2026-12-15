@@ -364,8 +364,7 @@ class Sam3VideoBase(nn.Module):
 
     @property
     def device(self):
-        self._device = getattr(self, "_device", None) or next(self.parameters()).device
-        return self._device
+        return next(self.parameters()).device
 
     def _init_dist_pg_cpu(self):
         # a short 3-min timeout to quickly detect any synchronization failures
@@ -1193,6 +1192,7 @@ class Sam3VideoBase(nn.Module):
         orig_vid_width: int,
         feature_cache: Dict,
         tracker_metadata_new=None,
+        offload_state_to_cpu=False,
     ):
         # initialize tracking scores with detection scores
         new_det_fa_inds: npt.NDArray = tracker_update_plan["new_det_fa_inds"]
@@ -1220,6 +1220,7 @@ class Sam3VideoBase(nn.Module):
                 orig_vid_height=orig_vid_height,
                 orig_vid_width=orig_vid_width,
                 feature_cache=feature_cache,
+                offload_state_to_cpu=offload_state_to_cpu,
             )
 
         # Step 2: remove from SAM2 inference states those objects removed by heuristics
@@ -1844,6 +1845,7 @@ class Sam3VideoBase(nn.Module):
         orig_vid_height: int,
         orig_vid_width: int,
         feature_cache: Dict,
+        offload_state_to_cpu=False,
     ):
         """Add a new object to SAM2 inference states."""
         prev_tracker_state = (
@@ -1859,6 +1861,7 @@ class Sam3VideoBase(nn.Module):
             video_height=orig_vid_height,
             video_width=orig_vid_width,
             num_frames=num_frames,
+            offload_state_to_cpu=offload_state_to_cpu,
         )
         new_tracker_state["backbone_out"] = (
             prev_tracker_state.get("backbone_out", None)

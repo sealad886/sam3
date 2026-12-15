@@ -33,12 +33,6 @@ SAM3_COLLECTIVE_OP_TIMEOUT_SEC = int(os.getenv("SAM3_COLLECTIVE_OP_TIMEOUT_SEC",
 
 logger = get_logger(__name__)
 
-if torch.cuda.get_device_properties(0).major >= 8:
-    # turn on tfloat32 for Ampere GPUs (https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-
-
 class Sam3MultiplexTrackerPredictor(nn.Module):
     def __init__(
         self,
@@ -167,9 +161,6 @@ class Sam3MultiplexTrackerPredictor(nn.Module):
         self.model = model
         self.per_obj_inference = per_obj_inference
         self.fill_hole_area = fill_hole_area
-        # use bfloat16 inference for Flash Attention kernel
-        self.bf16_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        self.bf16_context.__enter__()  # keep using for the entire model process
 
     def __getattr__(self, name):
         # Expose all attributes of the underlying model
@@ -443,6 +434,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_height: int,
         orig_vid_width: int,
         is_image_only: bool = False,
+        offload_state_to_cpu=False,
     ):
         profiling_enabled = self._start_profiling(frame_idx)
 
@@ -459,6 +451,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 orig_vid_height=orig_vid_height,
                 orig_vid_width=orig_vid_width,
                 is_image_only=is_image_only,
+                offload_state_to_cpu=offload_state_to_cpu,
             )
         finally:
             if profiling_enabled:
@@ -487,6 +480,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_height: int,
         orig_vid_width: int,
         is_image_only: bool,
+        offload_state_to_cpu=False,
     ):
         """
         This function handles one-step inference for the multiplex model in an SPMD manner.
@@ -594,6 +588,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 orig_vid_height=orig_vid_height,
                 orig_vid_width=orig_vid_width,
                 feature_cache=feature_cache,
+                offload_state_to_cpu=offload_state_to_cpu,
             )
 
         # Step 5: finally, build the outputs for this frame (it only needs to be done on GPU 0 since
@@ -2300,9 +2295,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         # Suppress if: keep_alive <= 0 AND not hotstart-only mode AND not removed
         suppress_by_unmatch = (
             (trk_keep_alive <= 0)
-            & torch.tensor(not self.suppress_unmatched_only_within_hotstart)
-            .pin_memory()
-            .to(device=device, non_blocking=True)
+            & (not self.suppress_unmatched_only_within_hotstart)
             & ~removed_mask
             & ~remove_by_unmatch
         )
@@ -2568,12 +2561,13 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 continue
             # Get the local high-res masks and object score logits for this inference state
             if self.is_multiplex and self.tracker.is_multiplex_dynamic:
-                local_idx = (
-                    # pyre-fixme[61]: `object_idx_assignment` is undefined, or not
-                    #  always defined.
-                    torch.tensor(object_idx_assignment[state_i])
-                    .pin_memory()
-                    .to(device=high_res_masks.device, non_blocking=True)
+                # pyre-fixme[61]: `object_idx_assignment` is undefined, or not
+                # always defined.
+                local_idx = torch.tensor(object_idx_assignment[state_i])
+                if high_res_masks.is_cuda:
+                    local_idx = local_idx.pin_memory()
+                local_idx = local_idx.to(
+                    device=high_res_masks.device, non_blocking=high_res_masks.is_cuda
                 )
                 local_high_res_masks = high_res_masks[local_idx]
                 local_object_score_logits = object_score_logits[local_idx]
@@ -2680,6 +2674,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_height: int,
         orig_vid_width: int,
         feature_cache: Dict,
+        offload_state_to_cpu=False,
     ):
         """Add new objects to SAM2 inference states."""
 
@@ -2718,6 +2713,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                     video_height=orig_vid_height,
                     video_width=orig_vid_width,
                     num_frames=num_frames,
+                    offload_state_to_cpu=offload_state_to_cpu,
                 )
                 new_sam2_state["backbone_out"] = (
                     prev_sam2_state.get("backbone_out", None)
@@ -2739,6 +2735,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                         video_height=orig_vid_height,
                         video_width=orig_vid_width,
                         num_frames=num_frames,
+                        offload_state_to_cpu=offload_state_to_cpu,
                     )
                     new_sam2_state["backbone_out"] = None
                     tracker_states_local = [new_sam2_state]
@@ -2751,6 +2748,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                     video_height=orig_vid_height,
                     video_width=orig_vid_width,
                     num_frames=num_frames,
+                    offload_state_to_cpu=offload_state_to_cpu,
                 )
                 new_sam2_state["backbone_out"] = (
                     prev_sam2_state.get("backbone_out", None)
@@ -2938,7 +2936,3 @@ class Sam3MultiplexPredictorWrapper(Sam3MultiplexTrackerPredictor):
         self.fill_hole_area = fill_hole_area
         self.is_multiplex = is_multiplex
         self.is_multiplex_dynamic = is_multiplex_dynamic
-
-        # use bfloat16 inference for Flash Attention kernel
-        self.bf16_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        self.bf16_context.__enter__()

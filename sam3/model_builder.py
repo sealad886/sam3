@@ -822,7 +822,9 @@ def build_sam3_video_model(
     return model
 
 
-def build_sam3_video_predictor(*model_args, gpus_to_use=None, device=None, **model_kwargs):
+def build_sam3_video_predictor(
+    *model_args, gpus_to_use=None, device=None, **model_kwargs
+):
     device = resolve_device(device)
     if device.type != "cuda":
         if gpus_to_use is not None:

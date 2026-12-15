@@ -1,8 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
-import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 from sam3.model.sam3_base_predictor import Sam3BasePredictor
@@ -68,20 +67,17 @@ class TestVideoPredictorStreaming(unittest.TestCase):
 
 
 class TestVideoPredictorShutdown(unittest.TestCase):
-    def test_exits_tracker_autocast_context(self) -> None:
-        predictor = Sam3VideoPredictor.__new__(Sam3VideoPredictor)
-        context = torch.amp.autocast("cpu", dtype=torch.bfloat16)
-        context.__enter__()
-        tracker = types.SimpleNamespace(bf16_context=context)
-        predictor.model = types.SimpleNamespace(tracker=tracker)
-        predictor._all_inference_states = {}
-        self.assertTrue(torch.is_autocast_enabled("cpu"))
-
-        predictor.shutdown()
-        predictor.shutdown()
+    @patch("sam3.model_builder.build_sam3_video_model")
+    def test_construction_and_shutdown_preserve_caller_autocast(self, build_model):
+        build_model.return_value.eval.return_value.device = torch.device("cpu")
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            predictor = Sam3VideoPredictor(device="cpu")
+            predictor.shutdown()
+            predictor.shutdown()
+            self.assertTrue(torch.is_autocast_enabled("cpu"))
 
         self.assertFalse(torch.is_autocast_enabled("cpu"))
-        self.assertIsNone(tracker.bf16_context)
+        self.assertFalse(torch.is_autocast_enabled("cuda"))
 
 
 class TestRemoveObjectRequest(unittest.TestCase):
