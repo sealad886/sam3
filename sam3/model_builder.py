@@ -1215,7 +1215,8 @@ def build_sam3_multiplex_video_predictor(
         max_num_objects=max_num_objects,
         postprocess_batch_size=16,
         use_batched_grounding=True,
-        batched_grounding_batch_size=16,
+        # The CUDA batch size can exhaust unified memory in FP32.
+        batched_grounding_batch_size=16 if device.type == "cuda" else 1,
         max_num_kboxes=0,
         sprinkle_removal_area=0,
         is_multiplex=True,

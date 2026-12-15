@@ -330,7 +330,6 @@ class Sam3MultiplexImageBase(Sam3Image):
         return batched_prompt
 
 
-
 def _grounding_frame_window(
     frame_idx, num_frames, start_frame_idx, max_frame_num_to_track, reverse
 ):
@@ -346,6 +345,7 @@ def _grounding_frame_window(
     # Forward propagation includes the last frame in the requested window.
     last = max(frame_idx, start_frame_idx + max_frame_num_to_track)
     return 0, min(num_frames, last + 1)
+
 
 class Sam3MultiplexDetector(Sam3MultiplexImageBase):
     def __init__(
