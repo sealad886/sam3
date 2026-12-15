@@ -148,7 +148,9 @@ class Sam3VideoInference(Sam3VideoBase):
         input_batch = BatchedDatapoint(
             img_batch=images,
             find_text_batch=find_text_batch,
-            find_inputs=copy_data_to_device(stages, device, non_blocking=True),
+            find_inputs=copy_data_to_device(
+                stages, device, non_blocking=device.type == "cuda"
+            ),
             find_targets=[None] * num_frames,
             find_metadatas=[None] * num_frames,
         )
@@ -395,6 +397,7 @@ class Sam3VideoInference(Sam3VideoBase):
             orig_vid_width=inference_state["orig_width"],
             is_image_only=inference_state["is_image_only"],
             allow_new_detections=has_text_prompt or has_geometric_prompt,
+            offload_state_to_cpu=inference_state.get("offload_state_to_cpu", False),
         )
         # update inference state
         inference_state["tracker_inference_states"] = tracker_states_local_new
@@ -762,6 +765,7 @@ class Sam3VideoInference(Sam3VideoBase):
             orig_vid_height=inference_state["orig_height"],
             orig_vid_width=inference_state["orig_width"],
             feature_cache=inference_state["feature_cache"],
+            offload_state_to_cpu=inference_state.get("offload_state_to_cpu", False),
         )
 
         # Synthesize obj_id_to_mask data for cached_frame_outputs to support _build_tracker_output during warmup

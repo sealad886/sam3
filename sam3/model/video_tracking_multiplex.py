@@ -1431,7 +1431,7 @@ class VideoTrackingMultiplex(nn.Module):
                 if feats.dim() == 5:
                     feats = multiplex_state.demux(feats).contiguous()
                     prev["maskmem_features"] = feats.to(
-                        storage_device, non_blocking=True
+                        storage_device, non_blocking=device.type == "cuda"
                     )
 
                 if feats.shape[0] == 0:
@@ -1451,7 +1451,7 @@ class VideoTrackingMultiplex(nn.Module):
                 if maskmem_enc.dim() == 5:
                     maskmem_enc = multiplex_state.demux(maskmem_enc).contiguous()
                     prev["maskmem_pos_enc"][-1] = maskmem_enc.to(
-                        storage_device, non_blocking=True
+                        storage_device, non_blocking=device.type == "cuda"
                     )
                 maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
 

@@ -2820,27 +2820,30 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
+        non_blocking = inference_state["device"].type == "cuda"
         if current_out.get("maskmem_features") is not None:
             maskmem_features = current_out["maskmem_features"]
             if inference_state["device"].type == "cuda":
                 maskmem_features = maskmem_features.to(torch.bfloat16)
-            maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+            maskmem_features = maskmem_features.to(
+                storage_device, non_blocking=non_blocking
+            )
         else:
             maskmem_features = None
 
         if current_out.get("image_features") is not None:
             assert "image_pos_enc" in current_out
             image_features = current_out["image_features"].to(
-                storage_device, non_blocking=True
+                storage_device, non_blocking=non_blocking
             )
             image_pos_enc = current_out["image_pos_enc"].to(
-                storage_device, non_blocking=True
+                storage_device, non_blocking=non_blocking
             )
         else:
             image_features = image_pos_enc = None
 
         pred_masks_gpu = current_out["pred_masks"]
-        pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
+        pred_masks = pred_masks_gpu.to(storage_device, non_blocking=non_blocking)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         with torch.profiler.record_function(
             "VideoTrackingMultiplexDemo.maskmem_pos_enc"
@@ -2923,18 +2926,21 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
+        non_blocking = inference_state["device"].type == "cuda"
         if inference_state["device"].type == "cuda":
             maskmem_features = maskmem_features.to(torch.bfloat16)
-        maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+        maskmem_features = maskmem_features.to(
+            storage_device, non_blocking=non_blocking
+        )
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         maskmem_pos_enc = self._get_maskmem_pos_enc(
             inference_state, {"maskmem_pos_enc": maskmem_pos_enc}
         )
 
         image_features = propagation_vision_feats[-1]
-        image_features = image_features.to(storage_device, non_blocking=True)
+        image_features = image_features.to(storage_device, non_blocking=non_blocking)
         image_pos_enc = propagation_vision_pos_embeds[-1]
-        image_pos_enc = image_pos_enc.to(storage_device, non_blocking=True)
+        image_pos_enc = image_pos_enc.to(storage_device, non_blocking=non_blocking)
         return maskmem_features, maskmem_pos_enc, image_features, image_pos_enc
 
     def _get_maskmem_pos_enc(self, inference_state, current_out):

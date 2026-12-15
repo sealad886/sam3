@@ -139,7 +139,7 @@ class Sam3Image(torch.nn.Module):
         # note: we allow using a list (or other indexable types) of tensors as img_batch
         # (e.g. for async frame loading in demo). In this case we index img_batch.tensors directly
         if isinstance(img_batch, torch.Tensor):
-            image = img_batch[unique_ids]
+            image = img_batch[unique_ids.to(img_batch.device)]
         elif unique_ids.numel() == 1:
             image = img_batch[unique_ids.item()].unsqueeze(0)
         else:

@@ -391,6 +391,7 @@ class Sam3VideoBase(nn.Module):
         orig_vid_width: int,
         is_image_only: bool = False,
         allow_new_detections: bool = True,
+        offload_state_to_cpu=False,
     ):
         """
         This function handles one-step inference for the DenseTracking model in an SPMD manner.
@@ -476,6 +477,7 @@ class Sam3VideoBase(nn.Module):
             orig_vid_height=orig_vid_height,
             orig_vid_width=orig_vid_width,
             feature_cache=feature_cache,
+            offload_state_to_cpu=offload_state_to_cpu,
         )
 
         # Step 5: finally, build the outputs for this frame (it only needs to be done on GPU 0 since

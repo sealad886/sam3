@@ -16,6 +16,7 @@ from sam3.model.position_encoding import PositionEmbeddingSine
 from sam3.model.sam3_base_predictor import Sam3BasePredictor
 from sam3.model.sam3_image_processor import Sam3Processor
 from sam3.model.sam3_multiplex_detector import Sam3MultiplexDetector
+from sam3.model.sam3_multiplex_tracking import Sam3MultiplexTracking
 from sam3.model.sam3_multiplex_video_predictor import Sam3MultiplexVideoPredictor
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model_builder import _create_geometry_encoder
@@ -223,3 +224,14 @@ class TestInferenceDevices(unittest.TestCase):
                     device="mps",
                 )
                 self.assertEqual(frames.device.type, device)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "MPS unavailable")
+    def test_multiplex_stages_are_on_mps_when_frames_stay_on_cpu(self):
+        frames = torch.zeros((3, 3, 16, 16))
+        state = {"device": torch.device("mps"), "constants": {}}
+        Sam3MultiplexTracking._construct_initial_input_batch(None, state, frames)
+        batch = state["input_batch"]
+        self.assertIs(batch.img_batch.tensors, frames)
+        for frame, stage in enumerate(batch.find_inputs):
+            self.assertEqual(stage.img_ids.device.type, "mps")
+            self.assertEqual(stage.img_ids.item(), frame)

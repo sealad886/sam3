@@ -155,7 +155,11 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             find_metadatas=[None] * num_frames,
         )
         with torch.profiler.record_function("Sam3MultiplexTracking.recursive_to"):
-            input_batch = recursive_to(input_batch, device, non_blocking=True)
+            # Stage tensors have temporary CPU sources. Synchronize MPS copies
+            # before those sources can be released and reused.
+            input_batch = recursive_to(
+                input_batch, device, non_blocking=device.type == "cuda"
+            )
         inference_state["input_batch"] = input_batch
 
         # construct the placeholder interactive prompts and tracking queries
