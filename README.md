@@ -64,7 +64,32 @@ This breakthrough is driven by an innovative data engine that has automatically 
 
 ## Installation
 
-### Prerequisites
+### Apple Silicon
+
+Install the native arm64 PyTorch wheels from PyPI in a Python 3.12 environment.
+
+```bash
+git clone https://github.com/sealad886/sam3.git
+cd sam3
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.10.0 torchvision==0.25.0
+python -m pip install -e '.[inference]'
+python -c 'import torch; assert torch.backends.mps.is_available(), "MPS is unavailable"'
+```
+
+SAM 3 image inference and SAM 3.1 Object Multiplex video inference select CUDA,
+MPS, or CPU, in that order. Pass `device="mps"` to require the Apple GPU or
+`device="cpu"` to run explicitly on CPU. For image inference, `Sam3Processor`
+uses the image model's device.
+
+On Apple Silicon, use eager inference with `compile=False` and the default
+OpenCV loader for MP4 files or folders of numbered JPEG frames. Video decoding
+and specific operations such as the Euclidean distance transform run on CPU.
+The CUDA compilation, warm-up, FlashAttention 3, TorchCodec GPU decoding, and
+legacy multi-GPU video paths require CUDA. The Apple Silicon setup covers inference.
+
+### CUDA
 
 - Python 3.12 or higher
 - PyTorch 2.7 or higher
@@ -87,9 +112,9 @@ pip install torch==2.10.0 torchvision --index-url https://download.pytorch.org/w
 3. **Clone the repository and install the package:**
 
 ```bash
-git clone https://github.com/facebookresearch/sam3.git
+git clone https://github.com/sealad886/sam3.git
 cd sam3
-pip install -e .
+pip install -e '.[inference]'
 ```
 
 4. **Install additional dependencies for example notebooks or development:**
@@ -110,54 +135,57 @@ pip install git+https://github.com/ronghanghu/cc_torch.git
 
 ## Getting Started
 
-⚠️ Before using SAM 3, please request access to the checkpoints on the SAM 3
-Hugging Face [repo](https://huggingface.co/facebook/sam3). Once accepted, you
-need to be authenticated to download the checkpoints. You can do this by running
-the following [steps](https://huggingface.co/docs/huggingface_hub/en/quick-start#authentication)
-(e.g. `hf auth login` after generating an access token.)
+Request access to `sam3.pt` for image inference and `sam3.1_multiplex.pt` for
+multiplex video inference. [SAM 3 image weights](https://huggingface.co/facebook/sam3)
+· [SAM 3.1 video weights](https://huggingface.co/facebook/sam3.1)
+
+After access is granted, run `hf auth login` with a read token that can access the
+models. If you already have the weights locally, pass `checkpoint_path` to each
+builder. [Hugging Face authentication](https://huggingface.co/docs/huggingface_hub/en/quick-start#authentication).
 
 ### Basic Usage
 
+#### SAM 3 image inference
+
 ```python
-import torch
-#################################### For Image ####################################
 from PIL import Image
-from sam3.model_builder import build_sam3_image_model
 from sam3.model.sam3_image_processor import Sam3Processor
-# Load the model
+from sam3.model_builder import build_sam3_image_model
+
 model = build_sam3_image_model()
 processor = Sam3Processor(model)
-# Load an image
-image = Image.open("<YOUR_IMAGE_PATH.jpg>")
+image = Image.open("<YOUR_IMAGE_PATH.jpg>").convert("RGB")
 inference_state = processor.set_image(image)
-# Prompt the model with text
 output = processor.set_text_prompt(state=inference_state, prompt="<YOUR_TEXT_PROMPT>")
-
-# Get the masks, bounding boxes, and scores
 masks, boxes, scores = output["masks"], output["boxes"], output["scores"]
+```
 
-#################################### For Video ####################################
+#### SAM 3.1 multiplex video inference
 
-from sam3.model_builder import build_sam3_video_predictor
+```python
+from sam3.model_builder import build_sam3_multiplex_video_predictor
 
-video_predictor = build_sam3_video_predictor()
-video_path = "<YOUR_VIDEO_PATH>" # a JPEG folder or an MP4 video file
-# Start a session
-response = video_predictor.handle_request(
-    request=dict(
-        type="start_session",
-        resource_path=video_path,
+video_predictor = build_sam3_multiplex_video_predictor(use_fa3=False)
+session_id = video_predictor.handle_request(
+    request=dict(type="start_session", resource_path="<VIDEO_MP4_OR_JPEG_FOLDER>")
+)["session_id"]
+try:
+    video_predictor.handle_request(
+        request=dict(
+            type="add_prompt",
+            session_id=session_id,
+            frame_index=0,
+            text="<YOUR_TEXT_PROMPT>",
+        )
     )
-)
-response = video_predictor.handle_request(
-    request=dict(
-        type="add_prompt",
-        session_id=response["session_id"],
-        frame_index=0, # Arbitrary frame index
-        text="<YOUR_TEXT_PROMPT>",
+    for frame in video_predictor.handle_stream_request(
+        request=dict(type="propagate_in_video", session_id=session_id)
+    ):
+        video_masks = frame["outputs"]["out_binary_masks"]
+finally:
+    video_predictor.handle_request(
+        request=dict(type="close_session", session_id=session_id)
     )
-)
-output = response["outputs"]
 ```
 
 ## Examples
@@ -363,6 +391,17 @@ To set up the development environment:
 pip install -e ".[dev,train]"
 ```
 
+Run the checkpoint-free inference tests with `python -m unittest discover -s test`.
+For physical Mac qualification with both official checkpoints, run from this
+checkout using the editable installation:
+
+```bash
+PYTORCH_ENABLE_MPS_FALLBACK=0 python test/qualify_inference.py \
+  --image-checkpoint /path/to/sam3.pt \
+  --video-checkpoint /path/to/sam3.1_multiplex.pt \
+  --devices mps cpu --report /tmp/sam3-qualification.json
+```
+
 To format the code:
 
 ```bash
@@ -390,6 +429,14 @@ Maddie Mintz, Mallika Malhotra, Matt Ward, Michelle Chan, Michelle Restrepo, Mir
 Nisha Deo, Peter Park, Phillip Thomas, Raghu Nayani, Rene Martinez Doehner, Robbie Adkins, Ross Girshik, Sasha
 Mitts, Shashank Jain, Spencer Whitehead, Ty Toledano, Valentin Gabeur, Vincent Cho, Vivian Lee, William Ngan,
 Xuehai He, Yael Yungster, Ziqi Pang, Ziyi Dou, Zoe Quake.
+
+The fork's Apple Silicon work builds on upstream proposals from vadims-git
+(MPS and CPU inference), mschweig (device-aware caches and pinning), kuihao
+(session dispatch), and msmackle (CPU distance transform).
+[Meta #627](https://github.com/facebookresearch/sam3/pull/627),
+[Meta #637](https://github.com/facebookresearch/sam3/pull/637),
+[Meta #543](https://github.com/facebookresearch/sam3/pull/543), and
+[Meta #510](https://github.com/facebookresearch/sam3/pull/510).
 
 ## Citing SAM 3
 
