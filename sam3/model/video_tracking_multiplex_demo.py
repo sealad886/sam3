@@ -6,6 +6,7 @@ from typing import Iterable, Optional
 import numpy as np
 import torch
 from sam3.model.data_misc import NestedTensor
+from sam3.model.device import use_inference_autocast
 from sam3.model.io_utils import load_video_frames
 from sam3.model.multiplex_utils import MultiplexState
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
@@ -78,8 +79,8 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
             image_size=self.image_size,
             offload_video_to_cpu=offload_video_to_cpu,
             async_loading_frames=async_loading_frames,
-            use_torchcodec=use_torchcodec,
-            use_cv2=use_cv2,
+            video_loader_type="torchcodec" if use_torchcodec else "cv2",
+            device=self.device,
         )
         inference_state = {}
         inference_state["images"] = images
@@ -95,11 +96,11 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
         # the original video height and width, used for resizing final output scores
         inference_state["video_height"] = video_height
         inference_state["video_width"] = video_width
-        inference_state["device"] = torch.device("cuda")
+        inference_state["device"] = self.device
         if offload_state_to_cpu:
             inference_state["storage_device"] = torch.device("cpu")
         else:
-            inference_state["storage_device"] = torch.device("cuda")
+            inference_state["storage_device"] = self.device
         # inputs on each frame
         inference_state["point_inputs_per_obj"] = {}
         inference_state["mask_inputs_per_obj"] = {}
@@ -1417,8 +1418,8 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
                     )
 
                 if prev_out is not None and prev_out["pred_masks"] is not None:
-                    prev_sam_mask_logits_singleton = prev_out["pred_masks"].cuda(
-                        non_blocking=True
+                    prev_sam_mask_logits_singleton = prev_out["pred_masks"].to(
+                        inference_state["device"], non_blocking=True
                     )
                     prev_sam_mask_logits_singleton = torch.clamp(
                         prev_sam_mask_logits_singleton, -32.0, 32.0
@@ -2634,7 +2635,11 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
         )
         if backbone_out is None:
             # Cache miss -- we will run inference on a single image
-            image = inference_state["images"][frame_idx].cuda().float().unsqueeze(0)
+            image = (
+                inference_state["images"][frame_idx]
+                .to(inference_state["device"], dtype=torch.float32)
+                .unsqueeze(0)
+            )
             # TODO: We should optimize this because we don't always need all three outs
             backbone_out = self.forward_image(
                 NestedTensor(tensors=image, mask=None),
@@ -2649,6 +2654,7 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
         features = self._prepare_backbone_features(backbone_out)
         return image, features
 
+    @use_inference_autocast
     def _run_single_frame_inference(
         self,
         inference_state,
@@ -2814,10 +2820,13 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
+        non_blocking = inference_state["device"].type == "cuda"
         if current_out.get("maskmem_features") is not None:
             maskmem_features = current_out["maskmem_features"]
+            if inference_state["device"].type == "cuda":
+                maskmem_features = maskmem_features.to(torch.bfloat16)
             maskmem_features = maskmem_features.to(
-                device=storage_device, dtype=torch.bfloat16, non_blocking=True
+                storage_device, non_blocking=non_blocking
             )
         else:
             maskmem_features = None
@@ -2825,16 +2834,16 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
         if current_out.get("image_features") is not None:
             assert "image_pos_enc" in current_out
             image_features = current_out["image_features"].to(
-                storage_device, non_blocking=True
+                storage_device, non_blocking=non_blocking
             )
             image_pos_enc = current_out["image_pos_enc"].to(
-                storage_device, non_blocking=True
+                storage_device, non_blocking=non_blocking
             )
         else:
             image_features = image_pos_enc = None
 
         pred_masks_gpu = current_out["pred_masks"]
-        pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
+        pred_masks = pred_masks_gpu.to(storage_device, non_blocking=non_blocking)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         with torch.profiler.record_function(
             "VideoTrackingMultiplexDemo.maskmem_pos_enc"
@@ -2865,6 +2874,7 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
                 )
         return compact_current_out, pred_masks_gpu
 
+    @use_inference_autocast
     def _run_memory_encoder(
         self,
         inference_state,
@@ -2916,17 +2926,21 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
 
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
-        maskmem_features = maskmem_features.to(torch.bfloat16)
-        maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+        non_blocking = inference_state["device"].type == "cuda"
+        if inference_state["device"].type == "cuda":
+            maskmem_features = maskmem_features.to(torch.bfloat16)
+        maskmem_features = maskmem_features.to(
+            storage_device, non_blocking=non_blocking
+        )
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         maskmem_pos_enc = self._get_maskmem_pos_enc(
             inference_state, {"maskmem_pos_enc": maskmem_pos_enc}
         )
 
         image_features = propagation_vision_feats[-1]
-        image_features = image_features.to(storage_device, non_blocking=True)
+        image_features = image_features.to(storage_device, non_blocking=non_blocking)
         image_pos_enc = propagation_vision_pos_embeds[-1]
-        image_pos_enc = image_pos_enc.to(storage_device, non_blocking=True)
+        image_pos_enc = image_pos_enc.to(storage_device, non_blocking=non_blocking)
         return maskmem_features, maskmem_pos_enc, image_features, image_pos_enc
 
     def _get_maskmem_pos_enc(self, inference_state, current_out):
@@ -3202,7 +3216,7 @@ class VideoTrackingMultiplexDemo(VideoTrackingDynamicMultiplex):
                 obj_output_dict["non_cond_frame_outputs"].pop(t, None)
 
     @torch.inference_mode()
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    @use_inference_autocast
     def warm_up_compilation(
         self, offload_video_to_cpu=False, offload_state_to_cpu=False
     ):
@@ -3252,11 +3266,11 @@ class Sam3VideoTrackingMultiplexDemo(VideoTrackingMultiplexDemo):
         # the original video height and width, used for resizing final output scores
         inference_state["video_height"] = video_height
         inference_state["video_width"] = video_width
-        inference_state["device"] = torch.device("cuda")
+        inference_state["device"] = self.device
         if offload_state_to_cpu:
             inference_state["storage_device"] = torch.device("cpu")
         else:
-            inference_state["storage_device"] = torch.device("cuda")
+            inference_state["storage_device"] = self.device
         # inputs on each frame
         inference_state["point_inputs_per_obj"] = {}
         inference_state["mask_inputs_per_obj"] = {}

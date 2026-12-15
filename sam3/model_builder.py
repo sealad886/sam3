@@ -3,9 +3,9 @@
 # pyre-unsafe
 
 import os
+from pathlib import Path
 from typing import Optional
 
-import pkg_resources
 import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
@@ -19,6 +19,7 @@ from sam3.model.decoder import (
     TransformerEncoderCrossAttention,
     TransformerEncoderDecoupledCrossAttention,
 )
+from sam3.model.device import resolve_device
 from sam3.model.encoder import TransformerEncoderFusion, TransformerEncoderLayer
 from sam3.model.geometry_encoders import SequenceGeometryEncoder
 from sam3.model.maskformer_segmentation import PixelDecoder, UniversalSegmentationHead
@@ -41,13 +42,21 @@ from sam3.model.sam1_task_predictor import SAM3InteractiveImagePredictor
 from sam3.model.sam3_image import Sam3Image, Sam3ImageOnVideoMultiGPU
 from sam3.model.sam3_tracking_predictor import Sam3TrackerPredictor
 from sam3.model.sam3_video_inference import Sam3VideoInferenceWithInstanceInteractivity
-from sam3.model.sam3_video_predictor import Sam3VideoPredictorMultiGPU
+from sam3.model.sam3_video_predictor import (
+    Sam3VideoPredictor,
+    Sam3VideoPredictorMultiGPU,
+)
 from sam3.model.text_encoder_ve import VETextEncoder
 from sam3.model.tokenizer_ve import SimpleTokenizer
 from sam3.model.video_tracking_multiplex import VideoTrackingDynamicMultiplex
 from sam3.model.vitdet import ViT
 from sam3.model.vl_combiner import SAM3VLBackbone, SAM3VLBackboneTri, TriHeadVisionOnly
 from sam3.sam.transformer import RoPEAttention
+
+
+_DEFAULT_BPE_PATH = str(
+    Path(__file__).with_name("assets") / "bpe_simple_vocab_16e6.txt.gz"
+)
 
 
 # Setup TensorFloat-32 for Ampere GPUs if available
@@ -561,18 +570,16 @@ def _load_checkpoint(model, checkpoint_path):
         )
 
 
-def _setup_device_and_mode(model, device, eval_mode):
-    """Setup model device and evaluation mode."""
-    if device == "cuda":
-        model = model.cuda()
-    if eval_mode:
-        model.eval()
-    return model
+def _inference_device(device, compile):
+    device = resolve_device(device)
+    if compile and device.type == "mps":
+        raise ValueError("SAM 3 torch.compile support requires CUDA on Apple Silicon")
+    return device
 
 
 def build_sam3_image_model(
     bpe_path=None,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     eval_mode=True,
     checkpoint_path=None,
     load_from_HF=True,
@@ -585,25 +592,25 @@ def build_sam3_image_model(
 
     Args:
         bpe_path: Path to the BPE tokenizer vocabulary
-        device: Device to load the model on ('cuda' or 'cpu')
+        device: Device for inference (defaults to CUDA, then MPS, then CPU)
         eval_mode: Whether to set the model to evaluation mode
         checkpoint_path: Optional path to model checkpoint
         enable_segmentation: Whether to enable segmentation head
         enable_inst_interactivity: Whether to enable instance interactivity (SAM 1 task)
-        compile_mode: To enable compilation, set to "default"
+        compile: Whether to compile model components (unavailable on MPS)
 
     Returns:
         A SAM3 image model
     """
     if bpe_path is None:
-        bpe_path = pkg_resources.resource_filename(
-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
-        )
+        bpe_path = _DEFAULT_BPE_PATH
 
+    device = _inference_device(device, compile)
     # Create visual components
     compile_mode = "default" if compile else None
     vision_encoder = _create_vision_backbone(
-        compile_mode=compile_mode, enable_inst_interactivity=enable_inst_interactivity
+        compile_mode=compile_mode,
+        enable_inst_interactivity=enable_inst_interactivity,
     )
 
     # Create text components
@@ -648,9 +655,9 @@ def build_sam3_image_model(
     if checkpoint_path is not None:
         _load_checkpoint(model, checkpoint_path)
 
-    # Setup device and mode
-    model = _setup_device_and_mode(model, device, eval_mode)
-
+    model.to(device=device)
+    if eval_mode:
+        model.eval()
     return model
 
 
@@ -681,7 +688,7 @@ def build_sam3_video_model(
     geo_encoder_use_img_cross_attn: bool = True,
     strict_state_dict_loading: bool = True,
     apply_temporal_disambiguation: bool = True,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     compile=False,
 ) -> Sam3VideoInferenceWithInstanceInteractivity:
     """
@@ -695,9 +702,9 @@ def build_sam3_video_model(
         Sam3VideoInferenceWithInstanceInteractivity: The instantiated dense tracking model
     """
     if bpe_path is None:
-        bpe_path = pkg_resources.resource_filename(
-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
-        )
+        bpe_path = _DEFAULT_BPE_PATH
+
+    device = _inference_device(device, compile)
 
     # Build Tracker module
     tracker = build_tracker(apply_temporal_disambiguation=apply_temporal_disambiguation)
@@ -815,7 +822,18 @@ def build_sam3_video_model(
     return model
 
 
-def build_sam3_video_predictor(*model_args, gpus_to_use=None, **model_kwargs):
+def build_sam3_video_predictor(
+    *model_args, gpus_to_use=None, device=None, **model_kwargs
+):
+    device = resolve_device(device)
+    if device.type != "cuda":
+        if gpus_to_use is not None:
+            raise ValueError("gpus_to_use requires a CUDA device")
+        return Sam3VideoPredictor(*model_args, device=device, **model_kwargs)
+    if gpus_to_use is None and device.index is not None:
+        gpus_to_use = [device.index]
+    elif device.index is not None and gpus_to_use and device.index != min(gpus_to_use):
+        raise ValueError("device must match the primary GPU in gpus_to_use")
     return Sam3VideoPredictorMultiGPU(
         *model_args, gpus_to_use=gpus_to_use, **model_kwargs
     )
@@ -942,7 +960,7 @@ def build_sam3_multiplex_video_model(
     use_fa3: bool = False,
     use_rope_real: bool = False,
     strict_state_dict_loading: bool = True,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     compile=False,
 ):
     """
@@ -960,6 +978,8 @@ def build_sam3_multiplex_video_model(
     Returns:
         VideoTrackingDynamicMultiplex: The instantiated multiplex tracking model
     """
+    device = _inference_device(device, compile)
+
     # Build multiplex-specific components
     maskmem_backbone = _create_multiplex_maskmem_backbone(
         multiplex_count=multiplex_count
@@ -1080,6 +1100,7 @@ def build_sam3_multiplex_video_predictor(
     session_expiration_sec: int = 1200,
     default_output_prob_thresh: float = 0.5,
     async_loading_frames: bool = True,
+    device=None,
 ):
     """
     Build a fully-initialized Sam3MultiplexVideoPredictor.
@@ -1101,14 +1122,13 @@ def build_sam3_multiplex_video_predictor(
         session_expiration_sec: Session expiration timeout in seconds
         default_output_prob_thresh: Default probability threshold for output masks
         async_loading_frames: Whether to load frames asynchronously
+        device: Inference device (defaults to CUDA, then MPS, then CPU)
 
     Returns:
         Sam3MultiplexVideoPredictor: The fully-initialized predictor
     """
     if bpe_path is None:
-        bpe_path = pkg_resources.resource_filename(
-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
-        )
+        bpe_path = _DEFAULT_BPE_PATH
 
     from sam3.model.sam3_multiplex_base import Sam3MultiplexPredictorWrapper
     from sam3.model.sam3_multiplex_detector import Sam3MultiplexDetector
@@ -1117,15 +1137,20 @@ def build_sam3_multiplex_video_predictor(
     )
     from sam3.model.sam3_multiplex_video_predictor import Sam3MultiplexVideoPredictor
 
-    # Build tracker
+    device = _inference_device(device, compile)
+    if warm_up and device.type != "cuda":
+        raise ValueError("SAM 3.1 compilation warm-up requires CUDA")
+    use_fa3 = use_fa3 and device.type == "cuda"
+
+    # The merged checkpoint is loaded once into the assembled model.
     tracker_model = build_sam3_multiplex_video_model(
-        checkpoint_path=checkpoint_path,
         load_from_HF=False,
         multiplex_count=multiplex_count,
         use_fa3=use_fa3,
         use_rope_real=use_rope_real,
         compile=False,
         strict_state_dict_loading=False,
+        device="cpu",
     )
     del tracker_model.backbone
     # pyrefly: ignore [bad-assignment]
@@ -1190,7 +1215,8 @@ def build_sam3_multiplex_video_predictor(
         max_num_objects=max_num_objects,
         postprocess_batch_size=16,
         use_batched_grounding=True,
-        batched_grounding_batch_size=16,
+        # The CUDA batch size can exhaust unified memory in FP32.
+        batched_grounding_batch_size=16 if device.type == "cuda" else 1,
         max_num_kboxes=0,
         sprinkle_removal_area=0,
         is_multiplex=True,
@@ -1230,7 +1256,7 @@ def build_sam3_multiplex_video_predictor(
                 f"Unexpected keys ({len(unexpected_keys)}): {unexpected_keys[:10]}..."
             )
 
-    demo_model.cuda().eval()
+    demo_model.to(device=device).eval()
 
     # Wrap in predictor
     predictor = Sam3MultiplexVideoPredictor(
@@ -1256,6 +1282,7 @@ def build_sam3_predictor(
     use_fa3: bool = True,
     use_rope_real: bool = True,
     async_loading_frames: bool = True,
+    device=None,
     **kwargs,
 ):
     """
@@ -1272,6 +1299,7 @@ def build_sam3_predictor(
         use_fa3: Use Flash Attention 3
         use_rope_real: Use real-valued RoPE
         async_loading_frames: Load video frames asynchronously
+        device: Inference device (defaults to CUDA, then MPS, then CPU)
         **kwargs: Additional arguments passed to the underlying builder
 
     Returns:
@@ -1307,6 +1335,7 @@ def build_sam3_predictor(
             compile=compile,
             warm_up=warm_up,
             async_loading_frames=async_loading_frames,
+            device=device,
             **kwargs,
         )
     elif version == "sam3":
@@ -1315,6 +1344,7 @@ def build_sam3_predictor(
             bpe_path=bpe_path,
             compile=compile,
             async_loading_frames=async_loading_frames,
+            device=device,
             **kwargs,
         )
     else:

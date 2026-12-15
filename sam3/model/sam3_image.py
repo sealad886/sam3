@@ -18,7 +18,7 @@ from .act_ckpt_utils import activation_ckpt_wrapper
 from .box_ops import box_cxcywh_to_xyxy
 from .data_misc import FindStage
 from .geometry_encoders import Prompt
-from .model_misc import inverse_sigmoid
+from .model_misc import assert_tensor, inverse_sigmoid
 
 
 def _update_out(out, out_name, out_value, auxiliary=True, update_aux=True):
@@ -105,13 +105,7 @@ class Sam3Image(torch.nn.Module):
 
     @property
     def device(self):
-        self._device = getattr(self, "_device", None) or next(self.parameters()).device
-        return self._device
-
-    def to(self, *args, **kwargs):
-        # clear cached _device in case the model is moved to a different device
-        self._device = None
-        return super().to(*args, **kwargs)
+        return next(self.parameters()).device
 
     def _get_img_feats(self, backbone_out, img_ids):
         """Retrieve correct image features from backbone output."""
@@ -121,7 +115,7 @@ class Sam3Image(torch.nn.Module):
                 # If this assert fails, it likely means we're requesting different img_ids (perhaps a different frame?)
                 # We currently don't expect this to happen. We could technically trigger a recompute here,
                 # but likely at the cost of a cpu<->gpu sync point, which would deteriorate perf
-                torch._assert_async((img_ids >= 0).all())
+                assert_tensor((img_ids >= 0).all(), "Requested image features are missing")
 
             vis_feats = backbone_out["backbone_fpn"][-self.num_feature_levels :]
             vis_pos_enc = backbone_out["vision_pos_enc"][-self.num_feature_levels :]
@@ -145,7 +139,7 @@ class Sam3Image(torch.nn.Module):
         # note: we allow using a list (or other indexable types) of tensors as img_batch
         # (e.g. for async frame loading in demo). In this case we index img_batch.tensors directly
         if isinstance(img_batch, torch.Tensor):
-            image = img_batch[unique_ids]
+            image = img_batch[unique_ids.to(img_batch.device)]
         elif unique_ids.numel() == 1:
             image = img_batch[unique_ids.item()].unsqueeze(0)
         else:
@@ -866,10 +860,12 @@ class Sam3ImageOnVideoMultiGPU(Sam3Image):
             assert len(feats["backbone_fpn"]) == 3  # SAM2 backbone always have 3 levels
             # cast the SAM2 backbone features to bfloat16 for all-gather (this is usually
             # a no-op, SAM2 backbone features are likely already in bfloat16 due to AMP)
-            backbone_fpn_bf16 = [x.to(torch.bfloat16) for x in feats["backbone_fpn"]]
-            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn_bf16[0])
-            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn_bf16[1])
-            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn_bf16[2])
+            backbone_fpn = [
+                x.to(torch.bfloat16) if x.is_cuda else x for x in feats["backbone_fpn"]
+            ]
+            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn[0])
+            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn[1])
+            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn[2])
             # vision_pos_enc is the same on all frames, so no need to all-gather them
             vision_pos_enc = feats["vision_pos_enc"]
 

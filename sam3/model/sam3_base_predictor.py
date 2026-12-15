@@ -10,12 +10,14 @@ Subclasses only need to override methods where their behavior differs.
 """
 
 import gc
+import inspect
 import time
 import uuid
 from typing import Dict, List, Optional
 
 import torch
 from sam3.logger import get_logger
+from sam3.model.device import inference_autocast
 
 logger = get_logger(__name__)
 
@@ -48,6 +50,10 @@ class Sam3BasePredictor:
         # Subclasses must populate these
         self.model = None
         self._all_inference_states: Dict[str, dict] = {}
+
+    @property
+    def device(self):
+        return getattr(self.model, "device", torch.device("cpu"))
 
     # ── Request dispatch ──────────────────────────────────────────────
 
@@ -154,6 +160,17 @@ class Sam3BasePredictor:
             init_kwargs["async_loading_frames"] = self.async_loading_frames
         if hasattr(self, "video_loader_type"):
             init_kwargs["video_loader_type"] = self.video_loader_type
+        params = inspect.signature(self.model.init_state).parameters
+        if not any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            if offload_state_to_cpu and "offload_state_to_cpu" not in params:
+                raise NotImplementedError(
+                    "This model does not support offload_state_to_cpu"
+                )
+            init_kwargs = {
+                key: value for key, value in init_kwargs.items() if key in params
+            }
         inference_state = self.model.init_state(**init_kwargs)
 
         if not session_id:
@@ -217,13 +234,11 @@ class Sam3BasePredictor:
 
         # Filter kwargs to only pass what the model accepts
         # (SAM3 has a simpler add_prompt than SAM3.1)
-        import inspect
-
         sig = inspect.signature(self.model.add_prompt)
         valid_params = set(sig.parameters.keys())
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
 
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with inference_autocast(self.device):
             frame_idx, outputs = self.model.add_prompt(**filtered_kwargs)
         return {"frame_index": frame_idx, "outputs": outputs}
 
@@ -243,7 +258,7 @@ class Sam3BasePredictor:
                 "no `add_tracker_new_mask`. Use a point or box prompt instead."
             )
         mask_tensor = torch.as_tensor(mask, dtype=torch.bool)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with inference_autocast(self.device):
             result_frame, outputs = self.model.add_tracker_new_mask(
                 inference_state=inference_state,
                 frame_idx=frame_idx,
@@ -264,9 +279,13 @@ class Sam3BasePredictor:
         inference_state = session["state"]
         self._extend_expiration_time(session)
 
-        result = self.model.remove_object(
-            inference_state, obj_id, frame_idx=frame_idx, is_user_action=is_user_action
-        )
+        with inference_autocast(self.device):
+            result = self.model.remove_object(
+                inference_state,
+                obj_id,
+                frame_idx=frame_idx,
+                is_user_action=is_user_action,
+            )
         # Handle both return conventions
         if result is None or (isinstance(result, tuple) and result[1] is None):
             import numpy as np
@@ -326,8 +345,6 @@ class Sam3BasePredictor:
                 max_frame_num_to_track=max_frame_num_to_track,
             )
             # Only pass output_prob_thresh / extra kwargs if the model supports them
-            import inspect
-
             sig = inspect.signature(self.model.propagate_in_video)
             if "output_prob_thresh" in sig.parameters:
                 propagate_kwargs["output_prob_thresh"] = output_prob_thresh
@@ -339,22 +356,22 @@ class Sam3BasePredictor:
                 if k in sig.parameters:
                     propagate_kwargs[k] = v
 
-            # Forward propagation
-            if propagation_direction in ["both", "forward"]:
-                for frame_idx, outputs in self.model.propagate_in_video(
-                    **propagate_kwargs,
-                    reverse=False,
-                ):
-                    _evict_cached_frame_output(
-                        inference_state, frame_idx, evict_cached_frame_outputs
+            for direction in ("forward", "backward"):
+                if propagation_direction not in ("both", direction):
+                    continue
+                with inference_autocast(self.device):
+                    frames = iter(
+                        self.model.propagate_in_video(
+                            **propagate_kwargs, reverse=direction == "backward"
+                        )
                     )
-                    yield {"frame_index": frame_idx, "outputs": outputs}
-            # Backward propagation
-            if propagation_direction in ["both", "backward"]:
-                for frame_idx, outputs in self.model.propagate_in_video(
-                    **propagate_kwargs,
-                    reverse=True,
-                ):
+                while True:
+                    # End the autocast scope before returning control to the caller.
+                    with inference_autocast(self.device):
+                        frame = next(frames, None)
+                    if frame is None:
+                        break
+                    frame_idx, outputs = frame
                     _evict_cached_frame_output(
                         inference_state, frame_idx, evict_cached_frame_outputs
                     )
@@ -385,9 +402,10 @@ class Sam3BasePredictor:
         per-process pool, so reserved memory keeps climbing across
         long-running workloads even though the Python-level objects are gone.
 
-        ``empty_cache()`` itself triggers a CUDA sync, so it is gated on
-        device memory pressure via the ``gpu_mem`` snapshot. Callers can
-        override the threshold per-call via ``clear_cache_threshold``.
+        CUDA cache eviction is gated on device memory pressure because it
+        synchronizes the device. Callers can set ``clear_cache_threshold``.
+        MPS releases cached allocations at close because it exposes no
+        device-wide free-memory reading for this threshold.
 
         When ``run_gc_collect=True``, the response includes a ``gpu_mem``
         snapshot (free / total / allocated / reserved bytes, plus active
@@ -440,18 +458,29 @@ class Sam3BasePredictor:
             # per-frame slots, so they don't need separate handling.
             state = session.get("state")
             if isinstance(state, dict):
+                input_batch = state.get("input_batch")
+                frames = getattr(input_batch, "img_batch", None)
+                frames = getattr(frames, "tensors", frames)
+                close_frames = getattr(frames, "close", None)
+                if close_frames is not None:
+                    close_frames()
+                del input_batch, frames, close_frames
                 state.clear()
             session.clear()
             del session
             if run_gc_collect:
                 gc.collect()
                 gpu_mem = self._gpu_mem_snapshot()
-                if (
-                    torch.cuda.is_available()
+                if self.device.type == "mps":
+                    torch.mps.empty_cache()
+                    gpu_mem = self._gpu_mem_snapshot()
+                elif (
+                    self.device.type == "cuda"
                     and gpu_mem["total_bytes"] > 0
                     and (100.0 - gpu_mem["free_pct"]) >= clear_cache_threshold
                 ):
-                    torch.cuda.empty_cache()
+                    with torch.cuda.device(self.device):
+                        torch.cuda.empty_cache()
                     post_gpu_mem = self._gpu_mem_snapshot()
                     logger.info(
                         f"empty_cache freed "
@@ -468,61 +497,31 @@ class Sam3BasePredictor:
         return result
 
     def _gpu_mem_snapshot(self) -> dict:
-        """Snapshot of current GPU memory state for inclusion in
-        session-close responses.
+        """Report memory for this predictor's device.
 
-        Lets clients track free HBM across the fleet without a separate
-        admission RPC: every ``close_session`` naturally exposes the
-        post-cleanup state (taken AFTER any ``empty_cache`` call), which
-        is exactly what the next session will face.
-
-        Fields:
-          - ``free_bytes`` / ``total_bytes`` — raw
-            ``torch.cuda.mem_get_info()``.
-          - ``allocated_bytes`` — ``torch.cuda.memory_allocated()``,
-            live tensor footprint (no caching pool overhead).
-          - ``reserved_bytes`` — ``torch.cuda.memory_reserved()``,
-            caching-allocator pool size.
-          - ``free_pct`` — ``free_bytes / total_bytes * 100`` for
-            convenient % thresholds.
-          - ``active_session_count`` — sessions still resident on this
-            predictor instance after the close.
-
-        Fail-open: any error reading the device returns zero stats so
-        a broken CUDA context (e.g., CPU-only test env) NEVER breaks
-        the session-close response.
+        CUDA exposes device-wide free/total bytes. MPS exposes only process
+        tensor allocations and driver allocations, which include the cache.
+        Zero free/total bytes indicate there is no device-wide reading.
         """
-        active_count = len(self._all_inference_states)
+        free_bytes = total_bytes = allocated_bytes = reserved_bytes = 0
         try:
-            free_bytes, total_bytes = torch.cuda.mem_get_info()
-        except RuntimeError:
-            # No active CUDA context (e.g., CPU-only test env).
-            return {
-                "free_bytes": 0,
-                "total_bytes": 0,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-                "free_pct": 0.0,
-                "active_session_count": active_count,
-            }
-        free_pct = (free_bytes / total_bytes) * 100 if total_bytes > 0 else 0.0
-        # ``memory_allocated`` / ``memory_reserved`` are cheap host-side
-        # bookkeeping reads (no CUDA sync) and complement
-        # ``mem_get_info`` by exposing the caching-allocator pool size
-        # vs the actual live tensor footprint.
-        allocated_bytes = (
-            torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
-        )
-        reserved_bytes = (
-            torch.cuda.memory_reserved() if torch.cuda.is_available() else 0
-        )
+            if self.device.type == "cuda":
+                free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
+                allocated_bytes = torch.cuda.memory_allocated(self.device)
+                reserved_bytes = torch.cuda.memory_reserved(self.device)
+            elif self.device.type == "mps":
+                allocated_bytes = torch.mps.current_allocated_memory()
+                reserved_bytes = torch.mps.driver_allocated_memory()
+        except (AssertionError, RuntimeError):
+            # An unavailable allocator should not prevent closing the session.
+            pass
         return {
             "free_bytes": free_bytes,
             "total_bytes": total_bytes,
             "allocated_bytes": allocated_bytes,
             "reserved_bytes": reserved_bytes,
-            "free_pct": free_pct,
-            "active_session_count": active_count,
+            "free_pct": (free_bytes / total_bytes) * 100 if total_bytes else 0.0,
+            "active_session_count": len(self._all_inference_states),
         }
 
     def _get_session(self, session_id):
@@ -539,4 +538,5 @@ class Sam3BasePredictor:
 
     def shutdown(self):
         """Shutdown the predictor and clear all sessions."""
-        self._all_inference_states.clear()
+        for session_id in list(self._all_inference_states):
+            self.close_session(session_id, run_gc_collect=False)

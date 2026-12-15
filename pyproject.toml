@@ -25,17 +25,25 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
+    "einops",
     "timm>=1.0.17",
     "numpy>=1.26,<2",
     "tqdm",
     "ftfy==6.1.1",
     "regex",
     "iopath>=0.1.10",
+    "psutil",
+    "pycocotools",
+    "scipy",
     "typing_extensions",
     "huggingface_hub",
 ]
 
 [project.optional-dependencies]
+inference = [
+    "opencv-python",
+    "scikit-image",
+]
 dev = [
     "pytest",
     "pytest-cov",
@@ -47,7 +55,6 @@ dev = [
     "yt-dlp",
     "pandas",
     "opencv-python",
-    "pycocotools",
     "numba",
     "python-rapidjson",
 ]
@@ -58,10 +65,9 @@ notebooks = [
     "ipywidgets",
     "ipycanvas",
     "ipympl",
-    "pycocotools",
-    "decord",
+    "decord; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "opencv-python",
-    "einops",
+    "pandas",
     "scikit-image",
     "scikit-learn",
 ]
@@ -70,7 +76,6 @@ train = [
     "submitit",
     "tensorboard",
     "zstandard",
-    "scipy",
     "torchmetrics",
     "fvcore",
     "fairscale",
@@ -129,7 +134,7 @@ module = [
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["test"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"

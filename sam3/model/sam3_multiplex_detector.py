@@ -330,6 +330,23 @@ class Sam3MultiplexImageBase(Sam3Image):
         return batched_prompt
 
 
+def _grounding_frame_window(
+    frame_idx, num_frames, start_frame_idx, max_frame_num_to_track, reverse
+):
+    """Return prefetch bounds without excluding the frame explicitly requested."""
+    if max_frame_num_to_track is None:
+        return 0, num_frames
+    if start_frame_idx is None:
+        start_frame_idx = 0
+    if reverse:
+        # Reverse propagation starts before the seed frame.
+        first = max(0, min(frame_idx, start_frame_idx - max_frame_num_to_track))
+        return first, min(num_frames, max(frame_idx + 1, start_frame_idx))
+    # Forward propagation includes the last frame in the requested window.
+    last = max(frame_idx, start_frame_idx + max_frame_num_to_track)
+    return 0, min(num_frames, last + 1)
+
+
 class Sam3MultiplexDetector(Sam3MultiplexImageBase):
     def __init__(
         self,
@@ -381,29 +398,13 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         Compute the FA detection outputs in a distributed manner, where all GPUs process
         a chunk of frames (equal to the number of GPUs) at once and store them in cache.
         """
-        # Calculate valid frame range based on max_frame_num_to_track
-        # We prevent pre-fetching beyond the tracking window relative to current frame
-        if max_frame_num_to_track is not None:
-            if propagate_in_video_start_frame_idx is None:
-                propagate_in_video_start_frame_idx = 0
-            if track_in_reverse:
-                # When going backwards, limit how far back we can go from current frame
-                valid_frame_start = max(
-                    0,
-                    propagate_in_video_start_frame_idx - max_frame_num_to_track + 1,
-                )
-                valid_frame_end = num_frames
-            else:
-                # When going forwards, limit how far ahead we can go from current frame
-                valid_frame_start = 0
-                valid_frame_end = min(
-                    num_frames,
-                    propagate_in_video_start_frame_idx + max_frame_num_to_track,
-                )
-        else:
-            # No tracking limit specified, use full video range
-            valid_frame_start = 0
-            valid_frame_end = num_frames
+        valid_frame_start, valid_frame_end = _grounding_frame_window(
+            frame_idx,
+            num_frames,
+            propagate_in_video_start_frame_idx,
+            max_frame_num_to_track,
+            track_in_reverse,
+        )
 
         # Step 1: fetch the FA outputs in the current chunk from buffer
         frame_idx_curr_b = frame_idx - frame_idx % self.world_size
@@ -562,17 +563,18 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
                 assert all(x.mask is None for x in inte_feats["backbone_fpn"])
                 # cast the SAM2 backbone features to bfloat16 for all-gather (this is usually
                 # a no-op, SAM2 backbone features are likely already in bfloat16 due to AMP)
-                inte_backbone_fpn_bf16 = [
-                    x.to(torch.bfloat16) for x in inte_feats["backbone_fpn"]
+                inte_backbone_fpn = [
+                    x.to(torch.bfloat16) if x.device.type == "cuda" else x
+                    for x in inte_feats["backbone_fpn"]
                 ]
                 inte_fpn0, inte_fpn_handle0 = self._gather_tensor(
-                    inte_backbone_fpn_bf16[0].tensors
+                    inte_backbone_fpn[0].tensors
                 )
                 inte_fpn1, inte_fpn_handle1 = self._gather_tensor(
-                    inte_backbone_fpn_bf16[1].tensors
+                    inte_backbone_fpn[1].tensors
                 )
                 inte_fpn2, inte_fpn_handle2 = self._gather_tensor(
-                    inte_backbone_fpn_bf16[2].tensors
+                    inte_backbone_fpn[2].tensors
                 )
                 # vision_pos_enc is the same on all frames, so no need to all-gather them
                 inte_vision_pos_enc = inte_feats["vision_pos_enc"]
@@ -583,10 +585,13 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
             assert all(x.mask is None for x in feats["backbone_fpn"])
             # cast the SAM2 backbone features to bfloat16 for all-gather (this is usually
             # a no-op, SAM2 backbone features are likely already in bfloat16 due to AMP)
-            backbone_fpn_bf16 = [x.to(torch.bfloat16) for x in feats["backbone_fpn"]]
-            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn_bf16[0].tensors)
-            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn_bf16[1].tensors)
-            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn_bf16[2].tensors)
+            backbone_fpn = [
+                x.to(torch.bfloat16) if x.device.type == "cuda" else x
+                for x in feats["backbone_fpn"]
+            ]
+            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn[0].tensors)
+            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn[1].tensors)
+            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn[2].tensors)
             # vision_pos_enc is the same on all frames, so no need to all-gather them
             vision_pos_enc = feats["vision_pos_enc"]
 
@@ -715,23 +720,13 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
         Returns:
             Tuple of (out, backbone_out) where out contains detection results for frame_idx.
         """
-        # Calculate valid frame range based on max_frame_num_to_track
-        if max_frame_num_to_track is not None:
-            if propagate_in_video_start_frame_idx is None:
-                propagate_in_video_start_frame_idx = 0
-            if track_in_reverse:
-                valid_frame_start = (
-                    propagate_in_video_start_frame_idx - max_frame_num_to_track + 1
-                )
-                valid_frame_end = propagate_in_video_start_frame_idx
-            else:
-                valid_frame_start = propagate_in_video_start_frame_idx
-                valid_frame_end = (
-                    propagate_in_video_start_frame_idx + max_frame_num_to_track
-                )
-        else:
-            valid_frame_start = 0
-            valid_frame_end = num_frames
+        _, valid_frame_end = _grounding_frame_window(
+            frame_idx,
+            num_frames,
+            propagate_in_video_start_frame_idx,
+            max_frame_num_to_track,
+            track_in_reverse,
+        )
 
         # Initialize grounding_buffer if not present
         if "grounding_buffer" not in grounding_cache:

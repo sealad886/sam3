@@ -68,7 +68,10 @@ class Mlp(nn.Module):
         self.drop2 = nn.Dropout(drop_probs[1])
 
     def forward(self, x):
-        x = addmm_act(type(self.act), self.fc1, x)
+        if x.is_cuda:
+            x = addmm_act(type(self.act), self.fc1, x)
+        else:
+            x = self.act(self.fc1(x))
         x = self.drop1(x)
         x = self.norm(x)
         x = self.fc2(x)
@@ -619,7 +622,7 @@ class Attention(nn.Module):
             k = k.reshape(B, self.num_heads, H * W, -1)
 
         if self.attn_type == AttentionType.Vanilla:
-            if self.use_fa3:
+            if q.is_cuda and self.use_fa3:
                 from sam3.perflib.fa3 import flash_attn_func
 
                 x = flash_attn_func(

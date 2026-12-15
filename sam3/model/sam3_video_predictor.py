@@ -17,6 +17,7 @@ from typing import List, Optional
 import psutil
 import torch
 from sam3.logger import get_logger
+from sam3.model.device import resolve_device
 from sam3.model.sam3_base_predictor import Sam3BasePredictor
 
 logger = get_logger(__name__)
@@ -34,25 +35,23 @@ class Sam3VideoPredictor(Sam3BasePredictor):
         video_loader_type="cv2",
         apply_temporal_disambiguation: bool = True,
         compile: bool = False,
+        device=None,
     ):
         super().__init__()
         self.async_loading_frames = async_loading_frames
         self.video_loader_type = video_loader_type
         from sam3.model_builder import build_sam3_video_model
 
-        self.model = (
-            build_sam3_video_model(
-                checkpoint_path=checkpoint_path,
-                bpe_path=bpe_path,
-                has_presence_token=has_presence_token,
-                geo_encoder_use_img_cross_attn=geo_encoder_use_img_cross_attn,
-                strict_state_dict_loading=strict_state_dict_loading,
-                apply_temporal_disambiguation=apply_temporal_disambiguation,
-                compile=compile,
-            )
-            .cuda()
-            .eval()
-        )
+        self.model = build_sam3_video_model(
+            checkpoint_path=checkpoint_path,
+            bpe_path=bpe_path,
+            has_presence_token=has_presence_token,
+            geo_encoder_use_img_cross_attn=geo_encoder_use_img_cross_attn,
+            strict_state_dict_loading=strict_state_dict_loading,
+            apply_temporal_disambiguation=apply_temporal_disambiguation,
+            compile=compile,
+            device=resolve_device(device),
+        ).eval()
 
     def remove_object(
         self,
@@ -79,10 +78,12 @@ class Sam3VideoPredictor(Sam3BasePredictor):
             nf = s["state"]["num_frames"]
             live_session_strs.append(f"'{sid}' ({nf} frames)")
         joined = ", ".join(live_session_strs)
-        mem_alloc = torch.cuda.memory_allocated() // 1024**2
-        mem_res = torch.cuda.memory_reserved() // 1024**2
-        max_alloc = torch.cuda.max_memory_allocated() // 1024**2
-        max_res = torch.cuda.max_memory_reserved() // 1024**2
+        if self.device.type != "cuda":
+            return f"live sessions: [{joined}]"
+        mem_alloc = torch.cuda.memory_allocated(self.device) // 1024**2
+        mem_res = torch.cuda.memory_reserved(self.device) // 1024**2
+        max_alloc = torch.cuda.max_memory_allocated(self.device) // 1024**2
+        max_res = torch.cuda.max_memory_reserved(self.device) // 1024**2
         return (
             f"live sessions: [{joined}], GPU memory: "
             f"{mem_alloc} MiB used and {mem_res} MiB reserved"
@@ -91,21 +92,12 @@ class Sam3VideoPredictor(Sam3BasePredictor):
 
     def _get_torch_and_gpu_properties(self):
         """Get a string for PyTorch and GPU properties."""
+        if self.device.type != "cuda":
+            return f"torch: {torch.__version__}, device: {self.device}"
         return (
             f"torch: {torch.__version__} with CUDA arch {torch.cuda.get_arch_list()}, "
-            f"GPU device: {torch.cuda.get_device_properties(torch.cuda.current_device())}"
+            f"GPU device: {torch.cuda.get_device_properties(self.device)}"
         )
-
-    def shutdown(self):
-        tracker = getattr(self.model, "tracker", None)
-        bf16_context = getattr(tracker, "bf16_context", None)
-        try:
-            if bf16_context is not None:
-                bf16_context.__exit__(None, None, None)
-        finally:
-            if tracker is not None:
-                tracker.bf16_context = None
-            super().shutdown()
 
 
 class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
@@ -129,14 +121,14 @@ class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.rank_str = f"rank={self.rank} with world_size={self.world_size}"
-        self.device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
-        torch.cuda.set_device(self.device)
+        device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
+        torch.cuda.set_device(device)
         self.has_shutdown = False
         if self.rank == 0:
             logger.info("\n\n\n\t*** START loading model on all ranks ***\n\n")
 
         logger.info(f"loading model on {self.rank_str} -- this could take a while ...")
-        super().__init__(*model_args, **model_kwargs)
+        super().__init__(*model_args, device=device, **model_kwargs)
         logger.info(f"loading model on {self.rank_str} -- DONE locally")
 
         if self.world_size > 1 and self.rank == 0:

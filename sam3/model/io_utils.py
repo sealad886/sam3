@@ -8,7 +8,7 @@ import queue
 import re
 import time
 import types
-from threading import Condition, get_ident, Lock, Thread
+from threading import Condition, Event, get_ident, Lock, Thread
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 from PIL import Image
 from sam3.logger import get_logger
+from sam3.model.device import resolve_device
 from tqdm import tqdm
 
 logger = get_logger(__name__)
@@ -36,6 +37,7 @@ def load_resource_as_video_frames(
     img_std: tuple[float, float, float] = (0.5, 0.5, 0.5),
     async_loading_frames: bool = False,
     video_loader_type: str = "cv2",
+    device: Optional[Union[str, torch.device]] = None,
 ) -> tuple[Any, int, int]:
     """
     Load video frames from either a video or an image (as a single-frame video).
@@ -69,7 +71,7 @@ def load_resource_as_video_frames(
             images.append(img)
         images = torch.stack(images)
         if not offload_video_to_cpu:
-            images = images.cuda()
+            images = images.to(resolve_device(device))
         return images, orig_height, orig_width
 
     is_image = (
@@ -83,6 +85,7 @@ def load_resource_as_video_frames(
             offload_video_to_cpu=offload_video_to_cpu,
             img_mean=img_mean,
             img_std=img_std,
+            device=device,
         )
     else:
         return load_video_frames(
@@ -93,6 +96,7 @@ def load_resource_as_video_frames(
             img_std=img_std,
             async_loading_frames=async_loading_frames,
             video_loader_type=video_loader_type,
+            device=device,
         )
 
 
@@ -102,6 +106,7 @@ def load_image_as_single_frame_video(
     offload_video_to_cpu: bool,
     img_mean: tuple[float, float, float] = (0.5, 0.5, 0.5),
     img_std: tuple[float, float, float] = (0.5, 0.5, 0.5),
+    device: Optional[Union[str, torch.device]] = None,
 ) -> tuple[torch.Tensor, int, int]:
     """Load an image as a single-frame video."""
     images, image_height, image_width = _load_img_as_tensor(image_path, image_size)
@@ -112,11 +117,9 @@ def load_image_as_single_frame_video(
     # pyrefly: ignore [bad-assignment]
     img_std = torch.tensor(img_std, dtype=torch.float16)[:, None, None]
     if not offload_video_to_cpu:
-        images = images.cuda()
-        # pyrefly: ignore [missing-attribute]
-        img_mean = img_mean.cuda()
-        # pyrefly: ignore [missing-attribute]
-        img_std = img_std.cuda()
+        images = images.to(resolve_device(device))
+        img_mean = img_mean.to(images.device)
+        img_std = img_std.to(images.device)
     # normalize by mean and std
     # pyrefly: ignore [unsupported-operation]
     images -= img_mean
@@ -133,6 +136,7 @@ def load_video_frames(
     img_std=(0.5, 0.5, 0.5),
     async_loading_frames=False,
     video_loader_type="cv2",
+    device=None,
 ):
     """
     Load the video frames from video_path. The frames are resized to image_size as in
@@ -143,13 +147,19 @@ def load_video_frames(
         # Check for pattern <load-dummy-video-N> where N is an integer
         match = re.match(r"<load-dummy-video-(\d+)>", video_path)
         num_frames = int(match.group(1)) if match else 60
-        return load_dummy_video(image_size, offload_video_to_cpu, num_frames=num_frames)
+        return load_dummy_video(
+            image_size, offload_video_to_cpu, num_frames=num_frames, device=device
+        )
     elif video_path.startswith("<load-zero-video"):
         # Check for pattern <load-zero-video-N> where N is an integer
         match = re.match(r"<load-zero-video-(\d+)>", video_path)
         num_frames = int(match.group(1)) if match else 60
         return load_dummy_video(
-            image_size, offload_video_to_cpu, num_frames=num_frames, do_zeros=True
+            image_size,
+            offload_video_to_cpu,
+            num_frames=num_frames,
+            do_zeros=True,
+            device=device,
         )
     elif os.path.isdir(video_path):
         return load_video_frames_from_image_folder(
@@ -159,6 +169,7 @@ def load_video_frames(
             img_mean=img_mean,
             img_std=img_std,
             async_loading_frames=async_loading_frames,
+            device=device,
         )
     elif os.path.splitext(video_path)[-1].lower() in VIDEO_EXTS:
         return load_video_frames_from_video_file(
@@ -169,6 +180,7 @@ def load_video_frames(
             img_std=img_std,
             async_loading_frames=async_loading_frames,
             video_loader_type=video_loader_type,
+            device=device,
         )
     else:
         # No recognized extension (e.g., extensionless OIL paths) — attempt video loading.
@@ -182,6 +194,7 @@ def load_video_frames(
                 img_std=img_std,
                 async_loading_frames=async_loading_frames,
                 video_loader_type=video_loader_type,
+                device=device,
             )
         except Exception as e:
             raise NotImplementedError(
@@ -197,6 +210,7 @@ def load_video_frames_from_image_folder(
     img_mean,
     img_std,
     async_loading_frames,
+    device=None,
 ):
     """
     Load the video frames from a directory of image files ("<frame_index>.<img_ext>" format)
@@ -224,7 +238,12 @@ def load_video_frames_from_image_folder(
 
     if async_loading_frames:
         lazy_images = AsyncImageFrameLoader(
-            img_paths, image_size, offload_video_to_cpu, img_mean, img_std
+            img_paths,
+            image_size,
+            offload_video_to_cpu,
+            img_mean,
+            img_std,
+            device=device,
         )
         return lazy_images, lazy_images.video_height, lazy_images.video_width
 
@@ -236,9 +255,9 @@ def load_video_frames_from_image_folder(
     ):
         images[n], video_height, video_width = _load_img_as_tensor(img_path, image_size)
     if not offload_video_to_cpu:
-        images = images.cuda()
-        img_mean = img_mean.cuda()
-        img_std = img_std.cuda()
+        images = images.to(resolve_device(device))
+        img_mean = img_mean.to(images.device)
+        img_std = img_std.to(images.device)
     # normalize by mean and std
     images -= img_mean
     images /= img_std
@@ -255,6 +274,7 @@ def load_video_frames_from_video_file(
     gpu_acceleration=False,
     gpu_device=None,
     video_loader_type="cv2",
+    device=None,
 ):
     """Load the video frames from a video file."""
     if video_loader_type == "cv2":
@@ -264,6 +284,7 @@ def load_video_frames_from_video_file(
             img_mean=img_mean,
             img_std=img_std,
             offload_video_to_cpu=offload_video_to_cpu,
+            device=device,
         )
     elif video_loader_type == "torchcodec":
         logger.info("Using torchcodec to load video file")
@@ -275,6 +296,7 @@ def load_video_frames_from_video_file(
             img_std=img_std,
             gpu_acceleration=gpu_acceleration,
             gpu_device=gpu_device,
+            device=device,
         )
         # The `AsyncVideoFileLoaderWithTorchCodec` class always loads the videos asynchronously,
         # so we just wait for its loading thread to finish if async_loading_frames=False.
@@ -293,7 +315,8 @@ def load_video_frames_from_video_file_using_cv2(
     img_mean: tuple = (0.5, 0.5, 0.5),
     img_std: tuple = (0.5, 0.5, 0.5),
     offload_video_to_cpu: bool = False,
-) -> torch.Tensor:
+    device: Optional[Union[str, torch.device]] = None,
+) -> tuple[torch.Tensor, int, int]:
     """
     Load video from path, convert to normalized tensor with specified preprocessing
 
@@ -304,7 +327,7 @@ def load_video_frames_from_video_file_using_cv2(
         img_std: Normalization standard deviation (RGB)
 
     Returns:
-        torch.Tensor: Preprocessed video tensor in shape (T, C, H, W) with float16 dtype
+        Normalized float32 frames of shape (T, C, H, W), original height, and width.
     """
     import cv2  # delay OpenCV import to avoid unnecessary dependency
 
@@ -319,21 +342,24 @@ def load_video_frames_from_video_file_using_cv2(
     num_frames = num_frames if num_frames > 0 else None
 
     frames = []
-    pbar = tqdm(desc=f"frame loading (OpenCV) [rank={RANK}]", total=num_frames)
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        with tqdm(
+            desc=f"frame loading (OpenCV) [rank={RANK}]", total=num_frames
+        ) as pbar:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-        # Convert BGR to RGB and resize
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_resized = cv2.resize(
-            frame_rgb, (image_size, image_size), interpolation=cv2.INTER_CUBIC
-        )
-        frames.append(frame_resized)
-        pbar.update(1)
-    cap.release()
-    pbar.close()
+                # Convert BGR to RGB and resize
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame_resized = cv2.resize(
+                    frame_rgb, (image_size, image_size), interpolation=cv2.INTER_CUBIC
+                )
+                frames.append(frame_resized)
+                pbar.update(1)
+    finally:
+        cap.release()
 
     if len(frames) == 0:
         raise RuntimeError(
@@ -350,11 +376,11 @@ def load_video_frames_from_video_file_using_cv2(
     # pyrefly: ignore [bad-assignment]
     img_std = torch.tensor(img_std, dtype=torch.float16).view(1, 3, 1, 1)
     if not offload_video_to_cpu:
-        video_tensor = video_tensor.cuda()
-        # pyrefly: ignore [missing-attribute]
-        img_mean = img_mean.cuda()
-        # pyrefly: ignore [missing-attribute]
-        img_std = img_std.cuda()
+        video_tensor = video_tensor.to(resolve_device(device))
+        img_mean = img_mean.to(video_tensor.device)
+        img_std = img_std.to(video_tensor.device)
+    # OpenCV returns byte-range pixels, like the JPEG and TorchCodec decoders.
+    video_tensor /= 255
     # normalize by mean and std
     # pyrefly: ignore [unsupported-operation]
     video_tensor -= img_mean
@@ -364,7 +390,9 @@ def load_video_frames_from_video_file_using_cv2(
     return video_tensor, original_height, original_width
 
 
-def load_dummy_video(image_size, offload_video_to_cpu, num_frames=60, do_zeros=False):
+def load_dummy_video(
+    image_size, offload_video_to_cpu, num_frames=60, do_zeros=False, device=None
+):
     """
     Load a dummy video with random frames for testing and compilation warmup purposes.
     """
@@ -374,7 +402,7 @@ def load_dummy_video(image_size, offload_video_to_cpu, num_frames=60, do_zeros=F
     else:
         images = torch.zeros(num_frames, 3, image_size, image_size, dtype=torch.float16)
     if not offload_video_to_cpu:
-        images = images.cuda()
+        images = images.to(resolve_device(device))
     return images, video_height, video_width
 
 
@@ -396,13 +424,24 @@ class AsyncImageFrameLoader:
     A list of video frames to be load asynchronously without blocking session start.
     """
 
-    def __init__(self, img_paths, image_size, offload_video_to_cpu, img_mean, img_std):
+    def __init__(
+        self,
+        img_paths,
+        image_size,
+        offload_video_to_cpu,
+        img_mean,
+        img_std,
+        device=None,
+    ):
         self.img_paths = img_paths
         self.image_size = image_size
-        self.offload_video_to_cpu = offload_video_to_cpu
+        self.device = (
+            torch.device("cpu") if offload_video_to_cpu else resolve_device(device)
+        )
         self.img_mean = img_mean
         self.img_std = img_std
-        # items in `self._images` will be loaded asynchronously
+        self._stop_loading = Event()
+        # items in `self.images` will be loaded asynchronously
         self.images = [None] * len(img_paths)
         # catch and raise any exceptions in the async loading thread
         self.exception = None
@@ -421,6 +460,8 @@ class AsyncImageFrameLoader:
                     range(len(self.images)),
                     desc=f"frame loading (image folder) [rank={RANK}]",
                 ):
+                    if self._stop_loading.is_set():
+                        break
                     self.__getitem__(n)
             except Exception as e:
                 self.exception = e
@@ -446,13 +487,17 @@ class AsyncImageFrameLoader:
         # normalize by mean and std
         img -= self.img_mean
         img /= self.img_std
-        if not self.offload_video_to_cpu:
-            img = img.cuda()
+        img = img.to(self.device)
         self.images[index] = img
         return img
 
     def __len__(self) -> int:
         return len(self.images)
+
+    def close(self):
+        self._stop_loading.set()
+        self.thread.join()
+        self.images.clear()
 
 
 class TorchCodecDecoder:
@@ -569,21 +614,15 @@ class AsyncVideoFileLoaderWithTorchCodec:
         gpu_acceleration: bool = True,
         gpu_device: Optional[torch.device] = None,
         use_rand_seek_in_loading: bool = False,
+        device: Optional[Union[str, torch.device]] = None,
     ) -> None:
-        # Check and possibly infer the output device (and also get its GPU id when applicable)
-        assert gpu_device is None or gpu_device.type == "cuda"
-        gpu_id = (
-            gpu_device.index
-            if gpu_device is not None and gpu_device.index is not None
-            else torch.cuda.current_device()
+        compute_device = resolve_device(device if device is not None else gpu_device)
+        if gpu_acceleration and compute_device.type != "cuda":
+            raise ValueError("TorchCodec GPU decoding requires CUDA")
+        self.out_device = (
+            torch.device("cpu") if offload_video_to_cpu else compute_device
         )
-        if offload_video_to_cpu:
-            out_device = torch.device("cpu")
-        else:
-            out_device = torch.device("cuda") if gpu_device is None else gpu_device
-        self.out_device = out_device
         self.gpu_acceleration = gpu_acceleration
-        self.gpu_id = gpu_id
         self.image_size = image_size
         self.offload_video_to_cpu = offload_video_to_cpu
         if not isinstance(img_mean, torch.Tensor):
@@ -594,9 +633,11 @@ class AsyncVideoFileLoaderWithTorchCodec:
         self.img_std = img_std
 
         if gpu_acceleration:
-            self.img_mean = self.img_mean.to(f"cuda:{self.gpu_id}")
-            self.img_std = self.img_std.to(f"cuda:{self.gpu_id}")
-            decoder_option = {"device": f"cuda:{self.gpu_id}"}
+            if compute_device.index is None:
+                compute_device = torch.device("cuda", torch.cuda.current_device())
+            self.img_mean = self.img_mean.to(compute_device)
+            self.img_std = self.img_std.to(compute_device)
+            decoder_option = {"device": str(compute_device)}
         else:
             self.img_mean = self.img_mean.cpu()
             self.img_std = self.img_std.cpu()

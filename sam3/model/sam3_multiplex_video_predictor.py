@@ -10,13 +10,8 @@ Handles warm-up compilation, bf16 autocast, and session management
 via the shared Sam3BasePredictor handle_request/handle_stream_request API.
 """
 
-from typing import Dict, Optional
-
 import torch
-from sam3.logger import get_logger
 from sam3.model.sam3_base_predictor import Sam3BasePredictor
-
-logger = get_logger(__name__)
 
 
 class Sam3MultiplexVideoPredictor(Sam3BasePredictor):
@@ -24,7 +19,7 @@ class Sam3MultiplexVideoPredictor(Sam3BasePredictor):
     User-facing predictor for SAM 3.1 multiplex video tracking.
 
     Wraps Sam3MultiplexTrackingWithInteractivity with:
-    - bf16 autocast
+    - CUDA bf16 autocast
     - Warm-up compilation (when compile=True)
     - Session expiration management
     - handle_request / handle_stream_request dispatch API (from Sam3BasePredictor)
@@ -44,12 +39,9 @@ class Sam3MultiplexVideoPredictor(Sam3BasePredictor):
         self.default_output_prob_thresh = default_output_prob_thresh
         self.async_loading_frames = async_loading_frames
 
-        # turn on tfloat32 for Ampere GPUs
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        # use bfloat16 inference for Flash Attention kernel
-        self.bf16_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        self.bf16_context.__enter__()
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
         if warm_up:
             self.model._warm_up_complete = False
