@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from numpy.typing import NDArray
-from sam3.model.edt import edt_triton
+from sam3.model.edt import euclidean_distance_transform
 
 
 def sample_box_points(
@@ -178,8 +178,8 @@ def sample_one_point_from_error_center(gt_masks, pred_masks, padding=True):
         padded_fp_masks = fp_masks
         padded_fn_masks = fn_masks
 
-    fn_mask_dt = edt_triton(padded_fn_masks)
-    fp_mask_dt = edt_triton(padded_fp_masks)
+    fn_mask_dt = euclidean_distance_transform(padded_fn_masks)
+    fp_mask_dt = euclidean_distance_transform(padded_fp_masks)
     if padding:
         fn_mask_dt = fn_mask_dt[:, 1:-1, 1:-1]
         fp_mask_dt = fp_mask_dt[:, 1:-1, 1:-1]

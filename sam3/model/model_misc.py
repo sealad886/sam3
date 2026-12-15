@@ -27,6 +27,14 @@ except ImportError:
     xformers = None
 
 
+def assert_tensor(condition, message):
+    if condition.device.type == "mps":
+        # MPS does not implement asynchronous assertions on older PyTorch wheels.
+        torch._assert(condition, message)
+    else:
+        torch._assert_async(condition, message)
+
+
 def inverse_sigmoid(x, eps=1e-3):
     """
     The inverse function for sigmoid activation function.
@@ -395,7 +403,7 @@ def multi_head_attention_forward(
     v = v.view(bsz, num_heads, src_len, head_dim)
 
     if attn_type == AttentionType.Vanilla:
-        if attn_mask is None and not is_causal and use_fa3:
+        if q.is_cuda and attn_mask is None and not is_causal and use_fa3:
             from sam3.perflib.fa3 import flash_attn_func
 
             assert dropout_p == 0.0
@@ -403,9 +411,10 @@ def multi_head_attention_forward(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
             ).transpose(1, 2)
         else:
-            torch.backends.cuda.enable_flash_sdp(True)
-            torch.backends.cuda.enable_math_sdp(True)
-            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            if q.is_cuda:
+                torch.backends.cuda.enable_flash_sdp(True)
+                torch.backends.cuda.enable_math_sdp(True)
+                torch.backends.cuda.enable_mem_efficient_sdp(True)
 
             attn_output = F.scaled_dot_product_attention(
                 q, k, v, attn_mask, dropout_p, is_causal

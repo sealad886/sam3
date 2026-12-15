@@ -73,7 +73,7 @@ class TransformerDecoderLayer(nn.Module):
         return tensor if pos is None else tensor + pos
 
     def forward_ffn(self, tgt):
-        with torch.amp.autocast(device_type="cuda", enabled=False):
+        with torch.amp.autocast(device_type=tgt.device.type, enabled=False):
             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
         tgt = tgt + self.dropout4(tgt2)
         tgt = self.norm3(tgt)
@@ -293,17 +293,17 @@ class TransformerDecoder(nn.Module):
             n_input = 4 if boxRPB == "both" else 2
             self.boxRPB_embed_x = MLP(n_input, d_model, nheads, 2)
             self.boxRPB_embed_y = MLP(n_input, d_model, nheads, 2)
-            self.compilable_cord_cache = None
+            coords_h = coords_w = None
             self.compilable_stored_size = None
             self.coord_cache = {}
 
             if resolution is not None and stride is not None:
                 feat_size = resolution // stride
-                coords_h, coords_w = self._get_coords(
-                    feat_size, feat_size, device="cuda"
-                )
-                self.compilable_cord_cache = (coords_h, coords_w)
+                coords_h, coords_w = self._get_coords(feat_size, feat_size, device="cpu")
                 self.compilable_stored_size = (feat_size, feat_size)
+
+            self.register_buffer("compiled_coords_h", coords_h, persistent=False)
+            self.register_buffer("compiled_coords_w", coords_w, persistent=False)
 
         self.roi_pooler = (
             RoIAlign(output_size=7, spatial_scale=1, sampling_ratio=-1, aligned=True)
@@ -354,8 +354,10 @@ class TransformerDecoder(nn.Module):
         H, W = feat_size
         boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1)
         bs, num_queries, _ = boxes_xyxy.shape
-        if self.compilable_cord_cache is None:
-            self.compilable_cord_cache = self._get_coords(H, W, reference_boxes.device)
+        if self.compiled_coords_h is None:
+            self.compiled_coords_h, self.compiled_coords_w = self._get_coords(
+                H, W, reference_boxes.device
+            )
             self.compilable_stored_size = (H, W)
 
         if torch.compiler.is_dynamo_compiling() or self.compilable_stored_size == (
@@ -363,11 +365,14 @@ class TransformerDecoder(nn.Module):
             W,
         ):
             # good, hitting the cache, will be compilable
-            coords_h, coords_w = self.compilable_cord_cache
+            coords_h, coords_w = self.compiled_coords_h, self.compiled_coords_w
         else:
             # cache miss, will create compilation issue
             # In case we're not compiling, we'll still rely on the dict-based cache
-            if feat_size not in self.coord_cache:
+            if (
+                feat_size not in self.coord_cache
+                or self.coord_cache[feat_size][0].device != reference_boxes.device
+            ):
                 self.coord_cache[feat_size] = self._get_coords(
                     H, W, reference_boxes.device
                 )
@@ -1056,13 +1061,16 @@ def functional_attention(
                 repeat_freqs_k=rope_k_repeat,
             )
 
-    if use_fa3:
+    if q.is_cuda and use_fa3:
         from sam3.perflib.fa3 import flash_attn_func
 
         assert dropout == 0.0
         out = flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
     else:
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        if q.is_cuda:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                out = torchF.scaled_dot_product_attention(q, k, v, dropout_p=dropout)
+        else:
             out = torchF.scaled_dot_product_attention(q, k, v, dropout_p=dropout)
         out = out.transpose(1, 2)  #  B * n * n_heads * (cv // num_heads)
 
@@ -1096,16 +1104,13 @@ class SimpleRoPEAttention(nn.Module):
         self.compute_cis = partial(
             compute_axial_cis, dim=d_model // num_heads, theta=rope_theta
         )
-        device = torch.device("cuda") if torch.cuda.is_available() else None
-        self.freqs_cis = self.compute_cis(
-            end_x=feat_sizes[0], end_y=feat_sizes[1], device=device
+        self.register_buffer(
+            "freqs_cis",
+            self.compute_cis(end_x=feat_sizes[0], end_y=feat_sizes[1]),
+            persistent=False,
         )
-
         self.use_fa3 = use_fa3
         self.use_rope_real = use_rope_real
-        if self.use_rope_real:
-            self.freqs_cis_real = self.freqs_cis.real
-            self.freqs_cis_imag = self.freqs_cis.imag
         self.rope_k_repeat = rope_k_repeat
 
     def forward(
@@ -1117,13 +1122,9 @@ class SimpleRoPEAttention(nn.Module):
     ) -> Union[Tensor, tuple[Tensor, Tensor]]:
         # Apply rotary position encoding
         w = h = math.sqrt(q.shape[-2])
-        self.freqs_cis = self.freqs_cis.to(q.device)
         if self.freqs_cis.shape[0] != q.shape[-2]:
             # pyrefly: ignore [bad-argument-type]
             self.freqs_cis = self.compute_cis(end_x=w, end_y=h, device=q.device)
-            if self.use_rope_real:
-                self.freqs_cis_real = self.freqs_cis.real
-                self.freqs_cis_imag = self.freqs_cis.imag
         if q.shape[-2] != k.shape[-2]:
             assert self.rope_k_repeat
 
@@ -1136,8 +1137,8 @@ class SimpleRoPEAttention(nn.Module):
             num_heads=self.num_heads,
             num_k_exclude_rope=num_k_exclude_rope,
             freqs_cis=self.freqs_cis,
-            freqs_cis_real=self.freqs_cis_real if self.use_rope_real else None,
-            freqs_cis_imag=self.freqs_cis_imag if self.use_rope_real else None,
+            freqs_cis_real=self.freqs_cis.real if self.use_rope_real else None,
+            freqs_cis_imag=self.freqs_cis.imag if self.use_rope_real else None,
             use_fa3=self.use_fa3,
             use_rope_real=self.use_rope_real,
             rope_k_repeat=self.rope_k_repeat,

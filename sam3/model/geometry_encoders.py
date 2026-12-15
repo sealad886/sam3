@@ -11,7 +11,7 @@ from typing_extensions import override
 
 from .act_ckpt_utils import activation_ckpt_wrapper
 from .box_ops import box_cxcywh_to_xyxy
-from .model_misc import get_clones
+from .model_misc import assert_tensor, get_clones
 
 
 def is_right_padded(mask):
@@ -45,8 +45,8 @@ def concat_padded_sequences(seq1, mask1, seq2, mask2, return_index: bool = False
     assert seq1_length == mask1.size(1)
     assert seq2_length == mask2.size(1)
 
-    torch._assert_async(is_right_padded(mask1))
-    torch._assert_async(is_right_padded(mask2))
+    assert_tensor(is_right_padded(mask1), "The first mask must be right-padded")
+    assert_tensor(is_right_padded(mask2), "The second mask must be right-padded")
 
     actual_seq1_lengths = (~mask1).sum(dim=-1)
     actual_seq2_lengths = (~mask2).sum(dim=-1)
@@ -590,6 +590,8 @@ class SequenceGeometryEncoder(nn.Module):
     def _encode_points(self, points, points_mask, points_labels, img_feats):
         points_embed = None
         n_points, bs = points.shape[:2]
+        if points.device.type == "mps" and n_points == 0:
+            return self.label_embed.weight.new_empty((0, bs, self.d_model)), points_mask
 
         if self.points_direct_project is not None:
             proj = self.points_direct_project(points)
@@ -633,6 +635,8 @@ class SequenceGeometryEncoder(nn.Module):
     def _encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
         boxes_embed = None
         n_boxes, bs = boxes.shape[:2]
+        if boxes.device.type == "mps" and n_boxes == 0:
+            return self.label_embed.weight.new_empty((0, bs, self.d_model)), boxes_mask
 
         if self.boxes_direct_project is not None:
             proj = self.boxes_direct_project(boxes)
@@ -646,7 +650,9 @@ class SequenceGeometryEncoder(nn.Module):
             # We need to denormalize, and convert to [x, y, x, y]
             boxes_xyxy = box_cxcywh_to_xyxy(boxes)
             scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype)
-            scale = scale.pin_memory().to(device=boxes_xyxy.device, non_blocking=True)
+            if boxes_xyxy.is_cuda:
+                scale = scale.pin_memory()
+            scale = scale.to(device=boxes_xyxy.device, non_blocking=boxes_xyxy.is_cuda)
             scale = scale.view(1, 1, 4)
             boxes_xyxy = boxes_xyxy * scale
             sampled = torchvision.ops.roi_align(

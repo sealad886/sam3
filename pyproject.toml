@@ -33,6 +33,7 @@ dependencies = [
     "regex",
     "iopath>=0.1.10",
     "psutil",
+    "pycocotools",
     "scipy",
     "typing_extensions",
     "huggingface_hub",
@@ -53,7 +54,6 @@ dev = [
     "yt-dlp",
     "pandas",
     "opencv-python",
-    "pycocotools",
     "numba",
     "python-rapidjson",
 ]
@@ -64,9 +64,9 @@ notebooks = [
     "ipywidgets",
     "ipycanvas",
     "ipympl",
-    "pycocotools",
     "decord; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "opencv-python",
+    "pandas",
     "scikit-image",
     "scikit-learn",
 ]
