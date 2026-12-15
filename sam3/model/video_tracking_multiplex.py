@@ -50,6 +50,21 @@ NO_OBJ_SCORE = -1024.0
 neck_outs = ["interactive", "sam2_backbone_out"]
 
 
+def run_tracker_module(tracker, name, module, *inputs):
+    coreml = getattr(tracker, "_coreml_tracker", None)
+    if coreml is not None:
+        (output,) = coreml.runtime.run(f"tracker_{name}", module, inputs)
+        return output
+    return module(*inputs)
+
+
+def project_tracker_features(tracker, decoder, level0, level1, *, interactive):
+    coreml = getattr(tracker, "_coreml_tracker", None)
+    if coreml is not None:
+        return coreml.project_features(level0, level1, interactive=interactive)
+    return decoder.conv_s0(level0), decoder.conv_s1(level1)
+
+
 class SAMOutput(TypedDict, total=True):
     # Outputs from a single SAM head forward
     low_res_multimasks: torch.Tensor
@@ -94,6 +109,8 @@ class StageOutput(TypedDict, total=False):
 
 
 class VideoTrackingMultiplex(nn.Module):
+    _coreml_tracker = None
+
     def __init__(
         self,
         backbone: nn.Module,
@@ -554,7 +571,9 @@ class VideoTrackingMultiplex(nn.Module):
             pos_enc = get_1d_sine_pe(pos_enc, dim=tpos_dim)
         else:
             raise NotImplementedError
-        pos_enc = self.obj_ptr_tpos_proj(pos_enc)
+        pos_enc = run_tracker_module(
+            self, "pointer_time", self.obj_ptr_tpos_proj, pos_enc
+        )
 
         return pos_enc
 
@@ -763,33 +782,50 @@ class VideoTrackingMultiplex(nn.Module):
                 # a learned `no_mask_embed` to indicate no mask input in this case).
                 sam_mask_prompt = None
 
-            sparse_embeddings, dense_embeddings = self.interactive_sam_prompt_encoder(
-                points=(sam_point_coords, sam_point_labels),
-                boxes=None,
-                masks=sam_mask_prompt,
-            )
+            if self._coreml_tracker is not None:
+                (
+                    low_res_multimasks,
+                    ious,
+                    sam_output_tokens,
+                    object_score_logits,
+                ) = self._coreml_tracker.interact(
+                    backbone_features,
+                    interactive_high_res_features,
+                    sam_point_coords,
+                    sam_point_labels,
+                    sam_mask_prompt,
+                    multimask_output,
+                )
+            else:
+                sparse_embeddings, dense_embeddings = (
+                    self.interactive_sam_prompt_encoder(
+                        points=(sam_point_coords, sam_point_labels),
+                        boxes=None,
+                        masks=sam_mask_prompt,
+                    )
+                )
 
-            # Clone image_pe and the outputs of sam_prompt_encoder
-            # to enable compilation
-            sparse_embeddings = self._maybe_clone(sparse_embeddings)
-            dense_embeddings = self._maybe_clone(dense_embeddings)
-            image_pe = self._maybe_clone(
-                self.interactive_sam_prompt_encoder.get_dense_pe()
-            )
-            (
-                low_res_multimasks,
-                ious,
-                sam_output_tokens,
-                object_score_logits,
-            ) = self.interactive_sam_mask_decoder(
-                image_embeddings=backbone_features,
-                image_pe=image_pe,
-                sparse_prompt_embeddings=sparse_embeddings,
-                dense_prompt_embeddings=dense_embeddings,
-                multimask_output=multimask_output,
-                repeat_image=True,
-                high_res_features=interactive_high_res_features,
-            )
+                # Clone image_pe and the outputs of sam_prompt_encoder
+                # to enable compilation
+                sparse_embeddings = self._maybe_clone(sparse_embeddings)
+                dense_embeddings = self._maybe_clone(dense_embeddings)
+                image_pe = self._maybe_clone(
+                    self.interactive_sam_prompt_encoder.get_dense_pe()
+                )
+                (
+                    low_res_multimasks,
+                    ious,
+                    sam_output_tokens,
+                    object_score_logits,
+                ) = self.interactive_sam_mask_decoder(
+                    image_embeddings=backbone_features,
+                    image_pe=image_pe,
+                    sparse_prompt_embeddings=sparse_embeddings,
+                    dense_prompt_embeddings=dense_embeddings,
+                    multimask_output=multimask_output,
+                    repeat_image=True,
+                    high_res_features=interactive_high_res_features,
+                )
 
         else:
             """
@@ -814,17 +850,31 @@ class VideoTrackingMultiplex(nn.Module):
 
             # Clone image_pe to enable compilation
             image_pe = self._maybe_clone(self.get_propagation_dense_pe())
-            out = self.sam_mask_decoder(
-                image_embeddings=backbone_features,
-                image_pe=image_pe,
-                high_res_features=propagation_high_res_features,
-                multimask_output=multimask_output,
-                extra_per_object_embeddings=output_merged_embed,
-            )
-            low_res_multimasks = out["masks"]  # [B, M, 3/1, H*4, W*4]
-            ious = out["iou_pred"]  # [B, M, 3/1]
-            sam_output_tokens = out["sam_tokens_out"]  # [B, M, 3/1, C]
-            object_score_logits = out["object_score_logits"]
+            if self._coreml_tracker is not None:
+                (
+                    low_res_multimasks,
+                    ious,
+                    sam_output_tokens,
+                    object_score_logits,
+                ) = self._coreml_tracker.propagate(
+                    backbone_features,
+                    image_pe,
+                    propagation_high_res_features,
+                    output_merged_embed,
+                    multimask_output,
+                )
+            else:
+                out = self.sam_mask_decoder(
+                    image_embeddings=backbone_features,
+                    image_pe=image_pe,
+                    high_res_features=propagation_high_res_features,
+                    multimask_output=multimask_output,
+                    extra_per_object_embeddings=output_merged_embed,
+                )
+                low_res_multimasks = out["masks"]  # [B, M, 3/1, H*4, W*4]
+                ious = out["iou_pred"]  # [B, M, 3/1]
+                sam_output_tokens = out["sam_tokens_out"]  # [B, M, 3/1, C]
+                object_score_logits = out["object_score_logits"]
 
             low_res_multimasks = multiplex_state.demux(low_res_multimasks)
             ious = multiplex_state.demux(ious)
@@ -894,10 +944,17 @@ class VideoTrackingMultiplex(nn.Module):
         if self.use_obj_ptrs_in_encoder:
             if is_interactive:
                 # pyre-fixme[29]: `Union[Module, Tensor]` is not a function.
-                obj_ptr = self.interactive_obj_ptr_proj(sam_output_token)
+                obj_ptr = run_tracker_module(
+                    self,
+                    "interactive_pointer",
+                    self.interactive_obj_ptr_proj,
+                    sam_output_token,
+                )
             else:
                 # pyre-fixme[29]: `Union[Module, Tensor]` is not a function.
-                obj_ptr = self.obj_ptr_proj(sam_output_token)
+                obj_ptr = run_tracker_module(
+                    self, "propagation_pointer", self.obj_ptr_proj, sam_output_token
+                )
 
             if self.pred_obj_scores and self.use_no_obj_ptr:
                 # pyrefly: ignore [unbound-name]
@@ -905,7 +962,9 @@ class VideoTrackingMultiplex(nn.Module):
                 if self.use_linear_no_obj_ptr:
                     obj_ptr = lambda_is_obj_appearing * obj_ptr + (
                         1 - lambda_is_obj_appearing
-                    ) * self.no_obj_ptr_linear(obj_ptr)
+                    ) * run_tracker_module(
+                        self, "absent_pointer", self.no_obj_ptr_linear, obj_ptr
+                    )
                 else:
                     if self.fixed_no_obj_ptr:
                         obj_ptr = lambda_is_obj_appearing * obj_ptr
@@ -975,7 +1034,12 @@ class VideoTrackingMultiplex(nn.Module):
             # produce an object pointer using the SAM decoder from the mask input
             sam_outputs = self._forward_sam_heads(
                 backbone_features=backbone_features,
-                mask_inputs=self.interactive_mask_downsample(mask_inputs_float),
+                mask_inputs=run_tracker_module(
+                    self,
+                    "mask_seed",
+                    self.interactive_mask_downsample,
+                    mask_inputs_float,
+                ),
                 interactive_high_res_features=high_res_features,
                 gt_masks=mask_inputs,
                 objects_to_interact=objects_in_mask,
@@ -998,7 +1062,9 @@ class VideoTrackingMultiplex(nn.Module):
                 if self.use_linear_no_obj_ptr:
                     obj_ptr = lambda_is_obj_appearing * obj_ptr + (
                         1 - lambda_is_obj_appearing
-                    ) * self.no_obj_ptr_linear(obj_ptr)
+                    ) * run_tracker_module(
+                        self, "absent_pointer", self.no_obj_ptr_linear, obj_ptr
+                    )
                 else:
                     if self.fixed_no_obj_ptr:
                         obj_ptr = lambda_is_obj_appearing * obj_ptr
@@ -1073,28 +1139,29 @@ class VideoTrackingMultiplex(nn.Module):
         if self.use_high_res_features_in_sam:
             # precompute projected level 0 and level 1 features in SAM decoder
             # to avoid running it again on every SAM click
-            if need_interactive_out:
-                backbone_out["interactive"]["backbone_fpn"][
-                    0
-                ].tensors = self.interactive_sam_mask_decoder.conv_s0(
-                    backbone_out["interactive"]["backbone_fpn"][0].tensors
-                )
-                backbone_out["interactive"]["backbone_fpn"][
-                    1
-                ].tensors = self.interactive_sam_mask_decoder.conv_s1(
-                    backbone_out["interactive"]["backbone_fpn"][1].tensors
-                )
-            if need_propagation_out:
-                backbone_out["sam2_backbone_out"]["backbone_fpn"][
-                    0
-                ].tensors = self.sam_mask_decoder.conv_s0(
-                    backbone_out["sam2_backbone_out"]["backbone_fpn"][0].tensors
-                )
-                backbone_out["sam2_backbone_out"]["backbone_fpn"][
-                    1
-                ].tensors = self.sam_mask_decoder.conv_s1(
-                    backbone_out["sam2_backbone_out"]["backbone_fpn"][1].tensors
-                )
+            for interactive, needed, key, decoder in (
+                (
+                    True,
+                    need_interactive_out,
+                    "interactive",
+                    self.interactive_sam_mask_decoder,
+                ),
+                (
+                    False,
+                    need_propagation_out,
+                    "sam2_backbone_out",
+                    self.sam_mask_decoder,
+                ),
+            ):
+                if needed:
+                    fpn = backbone_out[key]["backbone_fpn"]
+                    fpn[0].tensors, fpn[1].tensors = project_tracker_features(
+                        self,
+                        decoder,
+                        fpn[0].tensors,
+                        fpn[1].tensors,
+                        interactive=interactive,
+                    )
         # Clone to help torch.compile
         for out_type in backbone_out.keys():
             for i in range(len(backbone_out[out_type]["backbone_fpn"])):
@@ -1623,6 +1690,19 @@ class VideoTrackingMultiplex(nn.Module):
             #  defined.
             image_pos_embed = torch.cat(to_cat_image_pos_embed, dim=0)
 
+            if self._coreml_tracker is not None:
+                memory = self._coreml_tracker.attend(
+                    current_vision_feats[-1],
+                    vision_feat,
+                    image_feat,
+                    prompt,
+                    vision_pos_embed,
+                    image_pos_embed,
+                    prompt_pos_embed,
+                    num_obj_ptr_tokens,
+                )
+                return memory.permute(1, 2, 0).view(B, C, H, W)
+
             encoder_out = self.transformer.encoder(
                 image=current_vision_feats[-1],
                 src=vision_feat,
@@ -1731,7 +1811,9 @@ class VideoTrackingMultiplex(nn.Module):
 
             mux_mask_for_mem = torch.cat([mux_mask_for_mem, embedded_conditions], dim=1)
 
-        if isinstance(self.maskmem_backbone, SimpleMaskEncoder):
+        if self._coreml_tracker is not None:
+            maskmem_out = self._coreml_tracker.encode_memory(pix_feat, mux_mask_for_mem)
+        elif isinstance(self.maskmem_backbone, SimpleMaskEncoder):
             maskmem_out = self.maskmem_backbone(
                 pix_feat,
                 mux_mask_for_mem,

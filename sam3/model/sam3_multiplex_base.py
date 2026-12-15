@@ -24,6 +24,10 @@ from sam3.model.sam3_video_base import (
     RealizedAssociateDetTrkresult,
     Sam3VideoBase,
 )
+from sam3.model.video_tracking_multiplex import (
+    project_tracker_features,
+    run_tracker_module,
+)
 from sam3.perflib.masks_ops import mask_iou
 from sam3.train.masks_ops import rle_encode
 from torch import nn, Tensor
@@ -754,15 +758,13 @@ class Sam3MultiplexBase(Sam3VideoBase):
         if self.is_multiplex:
             # For the multiplex model we have separate interaction and propagation features
             # TODO: We do not need the interaction features every frame so there are rooms for optimization
-            interaction_sam_mask_decoder = self.tracker.interactive_sam_mask_decoder
             interaction_backbone_fpn = [
-                # pyrefly: ignore [missing-attribute]
-                interaction_sam_mask_decoder.conv_s0(
-                    sam3_image_out["interactive_backbone_fpn_0"]
-                ),
-                # pyrefly: ignore [missing-attribute]
-                interaction_sam_mask_decoder.conv_s1(
-                    sam3_image_out["interactive_backbone_fpn_1"]
+                *project_tracker_features(
+                    self.tracker,
+                    self.tracker.interactive_sam_mask_decoder,
+                    sam3_image_out["interactive_backbone_fpn_0"],
+                    sam3_image_out["interactive_backbone_fpn_1"],
+                    interactive=True,
                 ),
                 sam3_image_out[
                     "interactive_backbone_fpn_2"
@@ -777,12 +779,14 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 ],
             }
             backbone_cache["interactive"] = interaction_backbone_out
-        sam_mask_decoder = self.tracker.sam_mask_decoder
         sam2_backbone_fpn = [
-            # pyrefly: ignore [missing-attribute]
-            sam_mask_decoder.conv_s0(sam3_image_out["sam2_backbone_fpn_0"]),
-            # pyrefly: ignore [missing-attribute]
-            sam_mask_decoder.conv_s1(sam3_image_out["sam2_backbone_fpn_1"]),
+            *project_tracker_features(
+                self.tracker,
+                self.tracker.sam_mask_decoder,
+                sam3_image_out["sam2_backbone_fpn_0"],
+                sam3_image_out["sam2_backbone_fpn_1"],
+                interactive=False,
+            ),
             sam3_image_out["sam2_backbone_fpn_2"],  # fpn_2 doesn't need additional conv
         ]
         sam2_backbone_out = {
@@ -2639,8 +2643,11 @@ class Sam3MultiplexBase(Sam3VideoBase):
                             newly_suppressed_objects = newly_suppressed_objects.float()
                             new_pointers = (
                                 newly_suppressed_objects
-                                * self.tracker.no_obj_ptr_linear(  # pyrefly: ignore [not-callable]
-                                    existing_pointers
+                                * run_tracker_module(
+                                    self.tracker,
+                                    "absent_pointer",
+                                    self.tracker.no_obj_ptr_linear,
+                                    existing_pointers,
                                 )
                                 + (1 - newly_suppressed_objects) * existing_pointers
                             )
