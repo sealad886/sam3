@@ -75,7 +75,7 @@ class SimpleMaskDownSampler(nn.Module):
             self.interpol_size = list(interpol_size)
             assert len(self.interpol_size) == 2
 
-    def forward(self, x: torch.Tensor):
+    def resize(self, x: torch.Tensor):
         if self.interpol_size is not None and self.interpol_size != list(x.shape[-2:]):
             x = F.interpolate(
                 x.float(),
@@ -84,7 +84,10 @@ class SimpleMaskDownSampler(nn.Module):
                 mode="bilinear",
                 antialias=True,
             )
-        return self.encoder(x)
+        return x
+
+    def forward(self, x: torch.Tensor):
+        return self.encoder(self.resize(x))
 
 
 # Lightly adapted from ConvNext (https://github.com/facebookresearch/ConvNeXt)
@@ -196,16 +199,14 @@ class SimpleMaskEncoder(nn.Module):
             masks = F.sigmoid(masks)
         masks = self.mask_downsampler(masks)
 
-        ## Fuse pix_feats and downsampled masks
-        # in case the visual features are on CPU, cast them to CUDA
-        pix_feat = pix_feat.to(masks.device)
-
-        x = self.pix_feat_proj(pix_feat)
-        x = x + masks
-        x = self.fuser(x)
-        x = self.out_proj(x)
-
+        x = self.fuse_features(pix_feat.to(masks.device), masks)
         pos = self.position_encoding(x).to(x.dtype)
 
         # pyrefly: ignore [bad-return]
         return {"vision_features": x, "vision_pos_enc": [pos]}
+
+    def fuse_features(self, pix_feat: torch.Tensor, downsampled_masks: torch.Tensor):
+        x = self.pix_feat_proj(pix_feat)
+        x = x + downsampled_masks
+        x = self.fuser(x)
+        return self.out_proj(x)

@@ -32,12 +32,14 @@ class Sam3MultiplexVideoPredictor(Sam3BasePredictor):
         default_output_prob_thresh=0.5,
         async_loading_frames=True,
         warm_up=False,
+        coreml=None,
     ):
         super().__init__()
         self.model = model
         self.session_expiration_sec = session_expiration_sec
         self.default_output_prob_thresh = default_output_prob_thresh
         self.async_loading_frames = async_loading_frames
+        self.coreml = coreml
 
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -53,3 +55,8 @@ class Sam3MultiplexVideoPredictor(Sam3BasePredictor):
         super()._extend_expiration_time(session)
         if self.session_expiration_sec:
             session["expiration_sec"] = self.session_expiration_sec
+
+    def shutdown(self):
+        super().shutdown()
+        if self.coreml is not None:
+            self.coreml.release_models()

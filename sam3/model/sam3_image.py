@@ -181,12 +181,25 @@ class Sam3Image(torch.nn.Module):
         if prev_mask_pred is not None:
             img_feats = [img_feats[-1] + prev_mask_pred]
         # Encode geometry
-        geo_feats, geo_masks = self.geometry_encoder(
-            geo_prompt=geometric_prompt,
-            img_feats=img_feats,
-            img_sizes=vis_feat_sizes,
-            img_pos_embeds=img_pos_embeds,
-        )
+        runtime = getattr(self, "_coreml_runtime", None)
+        if runtime is None:
+            geo_feats, geo_masks = self.geometry_encoder(
+                geo_prompt=geometric_prompt,
+                img_feats=img_feats,
+                img_sizes=vis_feat_sizes,
+                img_pos_embeds=img_pos_embeds,
+            )
+        else:
+            from sam3.coreml.detector import encode_geometry
+
+            geo_feats, geo_masks = encode_geometry(
+                self.geometry_encoder,
+                runtime,
+                geometric_prompt,
+                img_feats[-1],
+                img_pos_embeds[-1],
+                vis_feat_sizes[-1],
+            )
         if visual_prompt_embed is None:
             visual_prompt_embed = torch.zeros(
                 (0, *geo_feats.shape[1:]), device=geo_feats.device
@@ -443,6 +456,13 @@ class Sam3Image(torch.nn.Module):
         with torch.profiler.record_function("SAM3Image._encode_prompt"):
             prompt, prompt_mask, backbone_out = self._encode_prompt(
                 backbone_out, find_input, geometric_prompt
+            )
+        runtime = getattr(self, "_coreml_runtime", None)
+        if runtime is not None:
+            from sam3.coreml.detector import ground
+
+            return ground(
+                self, runtime, backbone_out, find_input.img_ids, prompt, prompt_mask
             )
         # Run the encoder
         with torch.profiler.record_function("SAM3Image._run_encoder"):

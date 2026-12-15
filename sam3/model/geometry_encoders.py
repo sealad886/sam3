@@ -632,7 +632,21 @@ class SequenceGeometryEncoder(nn.Module):
         type_embed = self.label_embed(points_labels.long())
         return type_embed + points_embed, points_mask
 
-    def _encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
+    def _pool_boxes(self, boxes, img_feats):
+        H, W = img_feats.shape[-2:]
+        boxes_xyxy = box_cxcywh_to_xyxy(boxes)
+        scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype)
+        if boxes_xyxy.is_cuda:
+            scale = scale.pin_memory()
+        scale = scale.to(device=boxes_xyxy.device, non_blocking=boxes_xyxy.is_cuda)
+        boxes_xyxy = boxes_xyxy * scale.view(1, 1, 4)
+        return torchvision.ops.roi_align(
+            img_feats, boxes_xyxy.float().transpose(0, 1).unbind(0), self.roi_size
+        )
+
+    def _encode_boxes(
+        self, boxes, boxes_mask, boxes_labels, img_feats, box_samples=None
+    ):
         boxes_embed = None
         n_boxes, bs = boxes.shape[:2]
         if boxes.device.type == "mps" and n_boxes == 0:
@@ -644,19 +658,10 @@ class SequenceGeometryEncoder(nn.Module):
             boxes_embed = proj
 
         if self.boxes_pool_project is not None:
-            H, W = img_feats.shape[-2:]
-
-            # boxes are [Num_boxes, bs, 4], normalized in [0, 1]
-            # We need to denormalize, and convert to [x, y, x, y]
-            boxes_xyxy = box_cxcywh_to_xyxy(boxes)
-            scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype)
-            if boxes_xyxy.is_cuda:
-                scale = scale.pin_memory()
-            scale = scale.to(device=boxes_xyxy.device, non_blocking=boxes_xyxy.is_cuda)
-            scale = scale.view(1, 1, 4)
-            boxes_xyxy = boxes_xyxy * scale
-            sampled = torchvision.ops.roi_align(
-                img_feats, boxes_xyxy.float().transpose(0, 1).unbind(0), self.roi_size
+            sampled = (
+                self._pool_boxes(boxes, img_feats)
+                if box_samples is None
+                else box_samples
             )
             assert list(sampled.shape) == [
                 bs * n_boxes,
@@ -686,6 +691,22 @@ class SequenceGeometryEncoder(nn.Module):
 
         type_embed = self.label_embed(boxes_labels.long())
         return type_embed + boxes_embed, boxes_mask
+
+    def _project_and_encode(self, final_embeds, final_mask, img_feats, img_pos):
+        if self.final_proj is not None:
+            final_embeds = self.norm(self.final_proj(final_embeds))
+
+        if self.encode is not None:
+            for lay in self.encode:
+                final_embeds = activation_ckpt_wrapper(lay)(
+                    tgt=final_embeds,
+                    memory=img_feats,
+                    tgt_key_padding_mask=final_mask,
+                    pos=img_pos,
+                    act_ckpt_enable=self.training and self.use_act_ckpt,
+                )
+            final_embeds = self.encode_norm(final_embeds)
+        return final_embeds
 
     def _encode_masks(
         self,
@@ -831,19 +852,9 @@ class SequenceGeometryEncoder(nn.Module):
                 final_embeds, final_mask, cls, cls_mask
             )
 
-        if self.final_proj is not None:
-            final_embeds = self.norm(self.final_proj(final_embeds))
-
-        if self.encode is not None:
-            for lay in self.encode:
-                final_embeds = activation_ckpt_wrapper(lay)(
-                    tgt=final_embeds,
-                    memory=seq_first_img_feats,
-                    tgt_key_padding_mask=final_mask,
-                    pos=seq_first_img_pos_embeds,
-                    act_ckpt_enable=self.training and self.use_act_ckpt,
-                )
-            final_embeds = self.encode_norm(final_embeds)
+        final_embeds = self._project_and_encode(
+            final_embeds, final_mask, seq_first_img_feats, seq_first_img_pos_embeds
+        )
         # Finally, concat mask embeddings if any
         if masks is not None and self.mask_encoder is not None:
             # pyrefly: ignore [bad-unpacking]

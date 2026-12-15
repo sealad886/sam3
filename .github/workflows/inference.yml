@@ -15,12 +15,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: macOS arm64
             runner: macos-15
+            extra: coreml
           - platform: Linux CPU
             runner: ubuntu-latest
+            extra: inference
     env:
       HF_HUB_OFFLINE: "1"
       PYTORCH_ENABLE_MPS_FALLBACK: "0"
@@ -41,8 +44,12 @@ jobs:
         run: python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
       - name: Install SAM3
         run: |
-          python -m pip install '.[inference]'
+          python -m pip install '.[${{ matrix.extra }}]'
           python -m pip check
+      - name: Check installed Core ML Tools and system bindings
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}
+        run: python -c "import CoreML, coremltools; print(CoreML.MLMultiArray, coremltools.__version__)"
       - name: Check installed imports and run checkpoint-free tests
         working-directory: ${{ runner.temp }}
         run: |

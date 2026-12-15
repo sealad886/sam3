@@ -638,6 +638,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
             orig_vid_width=inference_state["orig_width"],
             is_image_only=inference_state["is_image_only"],
             offload_state_to_cpu=inference_state.get("offload_state_to_cpu", False),
+            frame_geometric_prompts=inference_state["per_frame_geometric_prompt"],
         )
         # update inference state
         inference_state["sam2_inference_states"] = tracker_states_local_new
@@ -1701,14 +1702,15 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
         # since it's a semantic prompt, we start over
         self.reset_state(inference_state)
 
-        # 1) add text prompt
+        # 1) Select the text or box-exemplar token across the clip.
         if text_str is not None:
             inference_state["text_prompt"] = text_str
-            # add the text prompt into the input batch (to be applied to *all* frames)
             inference_state["input_batch"].find_text_batch[0] = text_str
-            for t in range(inference_state["num_frames"]):
-                text_id = self.TEXT_ID_FOR_TEXT
-                inference_state["input_batch"].find_inputs[t].text_ids[...] = text_id
+            text_id = self.TEXT_ID_FOR_TEXT
+        else:
+            text_id = self.TEXT_ID_FOR_VISUAL
+        for stage in inference_state["input_batch"].find_inputs:
+            stage.text_ids[...] = text_id
 
         # 2) handle box prompt
         assert (boxes_xywh is not None) == (box_labels is not None)
@@ -2699,6 +2701,7 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
             input_batch=input_batch,
             geometric_prompt=geometric_prompt,
             feature_cache=feature_cache,
+            frame_geometric_prompts=inference_state["per_frame_geometric_prompt"],
         )
 
     @torch.inference_mode()

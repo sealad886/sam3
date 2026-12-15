@@ -89,6 +89,67 @@ and specific operations such as the Euclidean distance transform run on CPU.
 The CUDA compilation, warm-up, FlashAttention 3, TorchCodec GPU decoding, and
 legacy multi-GPU video paths require CUDA. The Apple Silicon setup covers inference.
 
+#### Core ML for SAM 3.1
+
+On Apple Silicon with macOS 15 or newer, install the optional Core ML backend
+in the native Python environment above.
+
+```bash
+python -m pip install -e '.[coreml]'
+```
+
+Select Core ML on the standard SAM 3.1 multiplex predictor. A video session
+accepts MP4 or a folder of numbered JPEGs. Use a single image path for image
+grounding with the same SAM 3.1 weights and prompt API.
+
+```python
+from sam3.model_builder import build_sam3_predictor
+
+predictor = build_sam3_predictor(
+    version="sam3.1",
+    backend="coreml",
+    checkpoint_path="/path/to/sam3.1_multiplex.pt",
+)
+session_id = predictor.handle_request(
+    {"type": "start_session", "resource_path": "/path/to/video.mp4"}
+)["session_id"]
+try:
+    predictor.handle_request(
+        {"type": "add_prompt", "session_id": session_id, "frame_index": 0, "text": "person"}
+    )
+    for frame in predictor.handle_stream_request(
+        {"type": "propagate_in_video", "session_id": session_id}
+    ):
+        masks = frame["outputs"]["out_binary_masks"]
+finally:
+    predictor.shutdown()
+```
+
+Core ML runs the vision encoder and its feature projections, the text and
+geometry encoders, grounding and segmentation, and the multiplex tracker
+heads and memory networks. The Python predictor manages sessions, prompts,
+and tracking state. Media decoding, tokenization, adaptive RoIAlign sampling,
+object association, and mask postprocessing run on the CPU.
+
+The first use of a graph exports a local `.mlpackage` from the checkpoint.
+Different prompt and tracking history shapes can require additional graphs.
+Allow time and disk space for the first run. The default cache is
+`~/Library/Caches/sam3/coreml`. Set `coreml_cache_dir` to use another directory.
+Cache entries depend on the checkpoint, graph source, and conversion settings.
+Core ML owns the tensor buffers used for prediction. Closing a session releases its state.
+`predictor.shutdown()` also releases loaded Core ML models and keeps the
+exported packages on disk.
+
+Core ML selects compute units from `ALL` by default. Set `coreml_compute_units`
+to `CPU_AND_GPU`, `CPU_AND_NE`, or `CPU_ONLY` to restrict placement. Core ML
+assigns operations to supported hardware. `coreml_precision="float32"` is
+the default. Choose `"float16"` for a separate precision and quality tradeoff.
+Use `predictor.coreml.component_stats` to inspect successful Core ML
+predictions by graph. The [physical qualification script](test/qualify_coreml.py)
+compares masks and object IDs against PyTorch MPS using Meta's checkpoint.
+Use `--save-coreml-result` followed by `--load-coreml-result` to run the two
+backends in separate processes.
+
 ### CUDA
 
 - Python 3.12 or higher

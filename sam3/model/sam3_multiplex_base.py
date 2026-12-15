@@ -24,6 +24,10 @@ from sam3.model.sam3_video_base import (
     RealizedAssociateDetTrkresult,
     Sam3VideoBase,
 )
+from sam3.model.video_tracking_multiplex import (
+    project_tracker_features,
+    run_tracker_module,
+)
 from sam3.perflib.masks_ops import mask_iou
 from sam3.train.masks_ops import rle_encode
 from torch import nn, Tensor
@@ -435,6 +439,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_width: int,
         is_image_only: bool = False,
         offload_state_to_cpu=False,
+        frame_geometric_prompts=None,
     ):
         profiling_enabled = self._start_profiling(frame_idx)
 
@@ -452,6 +457,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 orig_vid_width=orig_vid_width,
                 is_image_only=is_image_only,
                 offload_state_to_cpu=offload_state_to_cpu,
+                frame_geometric_prompts=frame_geometric_prompts,
             )
         finally:
             if profiling_enabled:
@@ -481,6 +487,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         orig_vid_width: int,
         is_image_only: bool,
         offload_state_to_cpu=False,
+        frame_geometric_prompts=None,
     ):
         """
         This function handles one-step inference for the multiplex model in an SPMD manner.
@@ -509,6 +516,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 feature_cache=feature_cache,
                 use_batched_grounding=self.use_batched_grounding,
                 batched_grounding_batch_size=self.batched_grounding_batch_size,
+                frame_geometric_prompts=frame_geometric_prompts,
             )
 
         # Step 2: each GPU propagates its local SAM2 states to get the SAM2 prediction masks.
@@ -648,6 +656,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
         reverse: bool,
         use_batched_grounding: bool = False,
         batched_grounding_batch_size: int = 16,
+        frame_geometric_prompts=None,
     ):
         # Step 1: if text feature is not cached in `feature_cache`, compute and cache it
         text_batch_key = tuple(input_batch.find_text_batch)
@@ -698,6 +707,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                         propagate_in_video_start_frame_idx=start_frame_idx,
                         feature_cache=feature_cache,
                         batch_size=batched_grounding_batch_size,
+                        frame_geometric_prompts=frame_geometric_prompts,
                     )
                 )
         else:
@@ -729,6 +739,7 @@ class Sam3MultiplexBase(Sam3VideoBase):
                     propagate_in_video_start_frame_idx=start_frame_idx,
                     # pass feature_cache for buffered backbone computation
                     feature_cache=feature_cache,
+                    frame_geometric_prompts=frame_geometric_prompts,
                 )
 
         # note: detections in `sam3_image_out` has already gone through NMS
@@ -754,15 +765,13 @@ class Sam3MultiplexBase(Sam3VideoBase):
         if self.is_multiplex:
             # For the multiplex model we have separate interaction and propagation features
             # TODO: We do not need the interaction features every frame so there are rooms for optimization
-            interaction_sam_mask_decoder = self.tracker.interactive_sam_mask_decoder
             interaction_backbone_fpn = [
-                # pyrefly: ignore [missing-attribute]
-                interaction_sam_mask_decoder.conv_s0(
-                    sam3_image_out["interactive_backbone_fpn_0"]
-                ),
-                # pyrefly: ignore [missing-attribute]
-                interaction_sam_mask_decoder.conv_s1(
-                    sam3_image_out["interactive_backbone_fpn_1"]
+                *project_tracker_features(
+                    self.tracker,
+                    self.tracker.interactive_sam_mask_decoder,
+                    sam3_image_out["interactive_backbone_fpn_0"],
+                    sam3_image_out["interactive_backbone_fpn_1"],
+                    interactive=True,
                 ),
                 sam3_image_out[
                     "interactive_backbone_fpn_2"
@@ -777,12 +786,14 @@ class Sam3MultiplexBase(Sam3VideoBase):
                 ],
             }
             backbone_cache["interactive"] = interaction_backbone_out
-        sam_mask_decoder = self.tracker.sam_mask_decoder
         sam2_backbone_fpn = [
-            # pyrefly: ignore [missing-attribute]
-            sam_mask_decoder.conv_s0(sam3_image_out["sam2_backbone_fpn_0"]),
-            # pyrefly: ignore [missing-attribute]
-            sam_mask_decoder.conv_s1(sam3_image_out["sam2_backbone_fpn_1"]),
+            *project_tracker_features(
+                self.tracker,
+                self.tracker.sam_mask_decoder,
+                sam3_image_out["sam2_backbone_fpn_0"],
+                sam3_image_out["sam2_backbone_fpn_1"],
+                interactive=False,
+            ),
             sam3_image_out["sam2_backbone_fpn_2"],  # fpn_2 doesn't need additional conv
         ]
         sam2_backbone_out = {
@@ -2639,8 +2650,11 @@ class Sam3MultiplexBase(Sam3VideoBase):
                             newly_suppressed_objects = newly_suppressed_objects.float()
                             new_pointers = (
                                 newly_suppressed_objects
-                                * self.tracker.no_obj_ptr_linear(  # pyrefly: ignore [not-callable]
-                                    existing_pointers
+                                * run_tracker_module(
+                                    self.tracker,
+                                    "absent_pointer",
+                                    self.tracker.no_obj_ptr_linear,
+                                    existing_pointers,
                                 )
                                 + (1 - newly_suppressed_objects) * existing_pointers
                             )

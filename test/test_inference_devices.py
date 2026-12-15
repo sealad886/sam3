@@ -4,13 +4,14 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from sam3.model.decoder import SimpleRoPEAttention
 from sam3.model.device import resolve_device
 from sam3.model.edt import euclidean_distance_transform
+from sam3.model.geometry_encoders import Prompt
 from sam3.model.io_utils import load_video_frames
 from sam3.model.position_encoding import PositionEmbeddingSine
 from sam3.model.sam3_base_predictor import Sam3BasePredictor
@@ -91,6 +92,74 @@ class TestInferenceDevices(unittest.TestCase):
                     batch_size=2,
                 )
                 self.assertEqual(out, 2)
+
+    def test_box_prompt_stays_on_its_frame_during_batching_and_prefetch(self):
+        empty = Prompt(box_embeddings=torch.empty(0, 1, 4))
+        box = Prompt(box_embeddings=torch.tensor([[[0.5, 0.5, 0.2, 0.3]]]))
+        frame_prompts = [box, None]
+        seen = []
+
+        def forward_grounding(geometric_prompt, **options):
+            seen.append(geometric_prompt)
+            return {
+                name: torch.zeros(1, 1, 1)
+                for name in (
+                    "pred_logits",
+                    "pred_boxes",
+                    "pred_boxes_xyxy",
+                    "pred_masks",
+                )
+            }
+
+        detector = SimpleNamespace(
+            rank=0,
+            world_size=1,
+            gather_backbone_out=False,
+            is_multiplex=True,
+            _get_geo_prompt_from_find_input=lambda _: empty,
+            _batch_find_inputs=lambda *args: None,
+            _get_dummy_object_ids=lambda logits: logits,
+            _gather_tensor=lambda tensor: ([tensor], None),
+            forward_grounding=forward_grounding,
+        )
+        for method in (
+            "_batch_geometric_prompts_from_list",
+            "_build_multigpu_buffer_next_chunk",
+        ):
+            setattr(
+                detector,
+                method,
+                MethodType(getattr(Sam3MultiplexDetector, method), detector),
+            )
+
+        Sam3MultiplexDetector.forward_video_grounding_multigpu(
+            detector,
+            backbone_out={},
+            find_inputs=[None, None],
+            geometric_prompt=box,
+            frame_idx=0,
+            num_frames=2,
+            multigpu_buffer={},
+            frame_geometric_prompts=frame_prompts,
+        )
+        self.assertEqual(seen, [box, empty])
+
+        Sam3MultiplexDetector._process_grounding_chunk_batched(
+            detector,
+            backbone_out={},
+            find_inputs=[None, None],
+            chunk_start=0,
+            chunk_end=2,
+            run_nms=False,
+            nms_prob_thresh=None,
+            nms_iou_thresh=None,
+            nms_use_iom=False,
+            feature_cache=None,
+            return_sam2_backbone_feats=False,
+            frame_geometric_prompts=frame_prompts,
+        )
+        torch.testing.assert_close(seen[-1].box_embeddings[:, :1], box.box_embeddings)
+        self.assertEqual(seen[-1].box_mask.tolist(), [[False], [True]])
 
     def test_rotary_attention_uses_torch_when_flash_attention_is_unavailable_on_cpu(
         self,

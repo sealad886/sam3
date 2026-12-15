@@ -1101,6 +1101,11 @@ def build_sam3_multiplex_video_predictor(
     default_output_prob_thresh: float = 0.5,
     async_loading_frames: bool = True,
     device=None,
+    *,
+    backend: str = "torch",
+    coreml_cache_dir=None,
+    coreml_compute_units: str = "ALL",
+    coreml_precision: str = "float32",
 ):
     """
     Build a fully-initialized Sam3MultiplexVideoPredictor.
@@ -1122,7 +1127,12 @@ def build_sam3_multiplex_video_predictor(
         session_expiration_sec: Session expiration timeout in seconds
         default_output_prob_thresh: Default probability threshold for output masks
         async_loading_frames: Whether to load frames asynchronously
-        device: Inference device (defaults to CUDA, then MPS, then CPU)
+        device: PyTorch device (defaults to CUDA, MPS, then CPU). The Core ML
+            backend uses CPU tensors for session control and Core ML for model graphs.
+        backend: "torch" or "coreml". Core ML requires Apple Silicon and macOS 15+.
+        coreml_cache_dir: Directory for checkpoint-specific exported graphs.
+        coreml_compute_units: Core ML compute unit policy (default "ALL").
+        coreml_precision: ML Program internal precision ("float32" or "float16").
 
     Returns:
         Sam3MultiplexVideoPredictor: The fully-initialized predictor
@@ -1136,6 +1146,38 @@ def build_sam3_multiplex_video_predictor(
         Sam3MultiplexTrackingWithInteractivity,
     )
     from sam3.model.sam3_multiplex_video_predictor import Sam3MultiplexVideoPredictor
+
+    if backend not in ("torch", "coreml"):
+        raise ValueError(f"Unknown SAM 3.1 inference backend {backend!r}")
+    coreml = None
+    if backend == "coreml":
+        if compile or warm_up:
+            raise ValueError(
+                "Core ML uses its own compiler; disable compile and warm_up"
+            )
+        if device is not None and torch.device(device).type != "cpu":
+            raise ValueError("Use coreml_compute_units to select Core ML compute units")
+        if not use_rope_real:
+            raise ValueError("Core ML requires use_rope_real=True")
+        from sam3.coreml.runtime import check_coreml_options, CoreMLRuntime
+
+        if checkpoint_path is None:
+            check_coreml_options(coreml_compute_units, coreml_precision)
+            checkpoint_path = download_ckpt_from_hf(version="sam3.1")
+        coreml = CoreMLRuntime(
+            checkpoint_path,
+            cache_dir=coreml_cache_dir,
+            compute_units=coreml_compute_units,
+            precision=coreml_precision,
+            model_options={"multiplex_count": multiplex_count},
+        )
+        device = "cpu"
+    elif (
+        coreml_cache_dir is not None
+        or coreml_compute_units != "ALL"
+        or coreml_precision != "float32"
+    ):
+        raise ValueError("Core ML options require backend='coreml'")
 
     device = _inference_device(device, compile)
     if warm_up and device.type != "cuda":
@@ -1249,6 +1291,16 @@ def build_sam3_multiplex_video_predictor(
                 remapped_ckpt[new_k] = v
             ckpt = remapped_ckpt
         missing_keys, unexpected_keys = demo_model.load_state_dict(ckpt, strict=False)
+        if coreml is not None:
+            missing_weights = [
+                name
+                for name in missing_keys
+                if not name.endswith((".freqs_cis_real", ".freqs_cis_imag"))
+            ]
+            if missing_weights:
+                raise ValueError(
+                    f"Core ML requires a complete SAM 3.1 checkpoint. Missing: {missing_weights[:10]}"
+                )
         if missing_keys:
             print(f"Missing keys ({len(missing_keys)}): {missing_keys[:10]}...")
         if unexpected_keys:
@@ -1265,7 +1317,14 @@ def build_sam3_multiplex_video_predictor(
         default_output_prob_thresh=default_output_prob_thresh,
         async_loading_frames=async_loading_frames,
         warm_up=warm_up,
+        coreml=coreml,
     )
+    if coreml is not None:
+        from sam3.coreml.detector import install_detector
+        from sam3.coreml.tracker import install_tracker
+
+        install_detector(demo_model.detector, coreml)
+        install_tracker(demo_model.tracker.model, coreml)
     return predictor
 
 
@@ -1283,6 +1342,7 @@ def build_sam3_predictor(
     use_rope_real: bool = True,
     async_loading_frames: bool = True,
     device=None,
+    backend: str = "torch",
     **kwargs,
 ):
     """
@@ -1300,6 +1360,7 @@ def build_sam3_predictor(
         use_rope_real: Use real-valued RoPE
         async_loading_frames: Load video frames asynchronously
         device: Inference device (defaults to CUDA, then MPS, then CPU)
+        backend: "torch" or "coreml" (SAM 3.1 only)
         **kwargs: Additional arguments passed to the underlying builder
 
     Returns:
@@ -1336,9 +1397,12 @@ def build_sam3_predictor(
             warm_up=warm_up,
             async_loading_frames=async_loading_frames,
             device=device,
+            backend=backend,
             **kwargs,
         )
     elif version == "sam3":
+        if backend != "torch":
+            raise ValueError("The Core ML backend is available for version='sam3.1'")
         return build_sam3_video_predictor(
             checkpoint_path=checkpoint_path,
             bpe_path=bpe_path,

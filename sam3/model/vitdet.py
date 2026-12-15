@@ -968,14 +968,7 @@ class ViT(nn.Module):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
 
-    def forward(self, tensor_list):
-        if isinstance(tensor_list, NestedTensor):
-            x = tensor_list.tensors
-            mask = tensor_list.mask
-        else:
-            x = tensor_list
-            mask = None
-
+    def _embed(self, x):
         x = self.patch_embed(x)
         h, w = x.shape[1], x.shape[2]
 
@@ -995,7 +988,17 @@ class ViT(nn.Module):
                 tiling=self.tile_abs_pos,
             )
 
-        x = self.ln_pre(x)
+        return self.ln_pre(x), s
+
+    def forward(self, tensor_list):
+        if isinstance(tensor_list, NestedTensor):
+            x = tensor_list.tensors
+            mask = tensor_list.mask
+        else:
+            x = tensor_list
+            mask = None
+
+        x, s = self._embed(x)
 
         outputs = []
         masks = None

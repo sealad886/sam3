@@ -44,6 +44,11 @@ inference = [
     "opencv-python",
     "scikit-image",
 ]
+coreml = [
+    "sam3[inference]",
+    "coremltools>=9,<10; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "pyobjc-framework-CoreML>=11,<14; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 dev = [
     "pytest",
     "pytest-cov",
